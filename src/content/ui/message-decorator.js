@@ -4,7 +4,6 @@ import { IdentityManager } from '../../shared/identity.js';
 import { CryptoEngine } from '../crypto/crypto.js';
 
 export class MessageDecorator {
-  // کش درون‌حافظه‌ای (Session) برای نمایش فوری پیام‌های رمزگشایی‌شده
   static sessionCache = new Map();
 
   static cachePlaintext(ciphertext, plaintext) {
@@ -17,9 +16,6 @@ export class MessageDecorator {
     this.sessionCache.clear();
   }
 
-  /**
-   * خواندن متن اصلی گره‌های متعلق به React (بدون محتوای تزریق‌شده توسط افزونه).
-   */
   static getRawText(el) {
     if (!el) return "";
     let text = "";
@@ -36,11 +32,6 @@ export class MessageDecorator {
     return text;
   }
 
-  /**
-   * اگر React گره DOM را برای یک پیام عادی بازیافت (Recycle) کرده باشد،
-   * ظرف رابط کاربری افزونه را پاک می‌کنیم.
-   * حتی اگر پیام در لیست چت‌ها بریده (Truncated) شده باشد، containsReservedPrefix آن را تشخیص می‌دهد.
-   */
   static cleanupIfRecycled(el) {
     if (!el || el.dataset?.baleEncDecorated !== "1") return false;
     const raw = this.getRawText(el);
@@ -121,8 +112,6 @@ export class MessageDecorator {
 
     const rawContent = this.getRawText(el);
 
-    // ۱. اولویت اول: اگر المان در پیش‌نمایش لیست چت‌ها یا صفحه خارج از چت است،
-    // حتی اگر متن کلید یا پیام رمزشده توسط بله بریده (Truncated) شده باشد، فوراً نشان پیش‌نمایش را رندر می‌کنیم.
     if (el.dataset.baleEncPreview === "1") {
       if (CONSTANTS.isKeyExchangePreview(rawContent)) {
         this.renderPreview(el, CONSTANTS.MESSAGES.KEY_EXCHANGE_PREVIEW, rawContent);
@@ -143,10 +132,8 @@ export class MessageDecorator {
       return;
     }
 
-    // پیام‌های تبادل کلید کامل در داخل چت توسط ContentController مدیریت می‌شوند.
     if (!ciphertextOverride && CONSTANTS.isKeyExchangeMessage(rawContent)) return;
 
-    // اگر یک پیام تبادل کلید بریده‌شده (مثلاً در هدر ریپلای داخل چت) وجود داشت، متن خام کلید را پنهان کن
     if (!ciphertextOverride && CONSTANTS.isKeyExchangePreview(rawContent)) {
       this.renderPreview(el, CONSTANTS.MESSAGES.KEY_EXCHANGE_PREVIEW, rawContent);
       return;
@@ -164,9 +151,14 @@ export class MessageDecorator {
     const isEcdh =
       ciphertext.startsWith(CONSTANTS.PREFIXES.ECDH) ||
       ciphertext.startsWith(CONSTANTS.LEGACY_PREFIXES.ECDH);
+    const recoveredKeysAll = await StorageManager.getAllRecoveredPeerKeys();
+    const recoveredCount = Object.values(recoveredKeysAll).reduce(
+      (sum, arr) => sum + (Array.isArray(arr) ? arr.length : 0),
+      0
+    );
     const peerMarker = chatConfig
-      ? `${chatConfig.mode || "rsa"}:${chatConfig.peerFingerprint || "none"}:${chatConfig.fingerprint || "none"}:${(chatConfig.peerKeyHistory || []).length}:${(chatConfig.passwordHistory || []).length}:${chatConfig.updatedAt || 0}`
-      : "none";
+      ? `${chatConfig.mode || "rsa"}:${chatConfig.peerFingerprint || "none"}:${chatConfig.fingerprint || "none"}:${(chatConfig.peerKeyHistory || []).length}:${(chatConfig.passwordHistory || []).length}:${recoveredCount}:${chatConfig.updatedAt || 0}`
+      : `none:${recoveredCount}`;
     const marker = `${ciphertext}|${peerMarker}`;
 
     if (el.dataset.baleEncProcessed === marker && el.dataset.baleEncFailed !== "true") {
@@ -187,10 +179,6 @@ export class MessageDecorator {
       await this.processPassword(el, ciphertext, chatConfig);
     }
   }
-
-  // ---------------------------------------------------------------------------
-  // حالت پسورد مشترک (PARDAG1 / BALEENC1) — پشتیبانی از پسورد فعلی + تاریخچه پسوردهای قبلی
-  // ---------------------------------------------------------------------------
 
   static async collectCandidatePasswords(chatConfig) {
     const passwords = [];
@@ -237,16 +225,12 @@ export class MessageDecorator {
         this.renderSuccess(el, plaintext, ciphertext);
         return;
       } catch {
-        // پسورد بعدی در تاریخچه را امتحان می‌کنیم
+        // ادامه به پسورد بعدی
       }
     }
 
     this.renderWarning(el, CONSTANTS.MESSAGES.DECRYPT_FAILED, ciphertext);
   }
-
-  // ---------------------------------------------------------------------------
-  // حالت تبادل کلید RSA (PARDAG2 / BALEENC2) — پشتیبانی از کلید فعلی + تاریخچه کلیدهای قبلی
-  // ---------------------------------------------------------------------------
 
   static getOwnPrivateKeyList(identity) {
     const list = [];
@@ -323,6 +307,16 @@ export class MessageDecorator {
       if (key) return key;
     }
 
+    // جستجو در کلیدهای بازیابی‌شده از تاریخچه چت (پس از نصب مجدد)
+    const recoveredAll = await StorageManager.getAllRecoveredPeerKeys();
+    for (const list of Object.values(recoveredAll)) {
+      if (!Array.isArray(list)) continue;
+      const match = list.find(
+        (entry) => entry && entry.fingerprint === kid && entry.signingPublicKeySpki
+      );
+      if (match) return match.signingPublicKeySpki;
+    }
+
     const pendingPeers = await StorageManager.getPendingPeers();
     for (const peer of Object.values(pendingPeers)) {
       if (peer && peer.peerFingerprint === kid && peer.peerSigningPublicKey) {
@@ -368,6 +362,15 @@ export class MessageDecorator {
       fromConfig(cfg);
     }
 
+    const recoveredAll = await StorageManager.getAllRecoveredPeerKeys();
+    for (const list of Object.values(recoveredAll)) {
+      if (!Array.isArray(list)) continue;
+      for (let i = list.length - 1; i >= 0; i--) {
+        const entry = list[i];
+        if (entry?.ecdhPublicKeySpki) addKey(entry.ecdhPublicKeySpki);
+      }
+    }
+
     if (identity?.ecdh?.publicKeySpki) {
       addKey(identity.ecdh.publicKeySpki);
     }
@@ -407,15 +410,13 @@ export class MessageDecorator {
     } catch (err) {
       if (err && err.message === "INVALID_SIGNATURE") {
         this.renderWarning(el, CONSTANTS.MESSAGES.INVALID_SIGNATURE, ciphertext);
+      } else if (err && err.message === "KEY_UNWRAP_FAILED") {
+        this.renderWarning(el, CONSTANTS.MESSAGES.OLD_PRIVATE_KEY_LOST, ciphertext);
       } else {
         this.renderWarning(el, CONSTANTS.MESSAGES.DECRYPT_FAILED, ciphertext);
       }
     }
   }
-
-  // ---------------------------------------------------------------------------
-  // حالت توافق کلید سبک ECDH P-256 + HKDF (PARDAG3 / BALEENC3)
-  // ---------------------------------------------------------------------------
 
   static async processEcdh(el, ciphertext, chatConfig) {
     let identity;
@@ -440,7 +441,7 @@ export class MessageDecorator {
     const peerEcdhPublicKeys = await this.resolvePeerEcdhKeys(kid, chatConfig, identity);
 
     if (ownEcdhPrivateKeys.length === 0 || peerEcdhPublicKeys.length === 0) {
-      this.renderWarning(el, CONSTANTS.MESSAGES.DECRYPT_FAILED, ciphertext);
+      this.renderWarning(el, CONSTANTS.MESSAGES.OLD_PRIVATE_KEY_LOST, ciphertext);
       return;
     }
 
@@ -467,7 +468,7 @@ export class MessageDecorator {
     if (lastErr && lastErr.message === "INVALID_SIGNATURE") {
       this.renderWarning(el, CONSTANTS.MESSAGES.INVALID_SIGNATURE, ciphertext);
     } else {
-      this.renderWarning(el, CONSTANTS.MESSAGES.DECRYPT_FAILED, ciphertext);
+      this.renderWarning(el, CONSTANTS.MESSAGES.OLD_PRIVATE_KEY_LOST, ciphertext);
     }
   }
 
@@ -541,7 +542,7 @@ export class MessageDecorator {
             this.sessionCache.set(token, result.plaintext);
             return result.plaintext;
           } catch {
-            // ادامه به کلید بعدی در تاریخچه
+            // ادامه به کلید بعدی
           }
         }
       }
@@ -555,16 +556,12 @@ export class MessageDecorator {
         this.sessionCache.set(token, plaintext);
         return plaintext;
       } catch {
-        // پسورد بعدی را امتحان می‌کنیم
+        // ادامه
       }
     }
 
     return null;
   }
-
-  // ---------------------------------------------------------------------------
-  // نمایش غیرمخرب (سازگار با React Virtual Scroll)
-  // ---------------------------------------------------------------------------
 
   static renderPreview(el, text = CONSTANTS.MESSAGES.DECRYPTED_BADGE, ciphertext = "") {
     const badge = document.createElement("span");
@@ -578,6 +575,7 @@ export class MessageDecorator {
     const notice = document.createElement("span");
     notice.className = "bale-enc-key-exchange";
     notice.textContent = text;
+    notice.title = CONSTANTS.MESSAGES.KEEP_KEY_MSG_WARN;
     this.mountUI(el, notice, rawPayload);
     delete el.dataset.baleEncFailed;
   }
@@ -605,6 +603,22 @@ export class MessageDecorator {
     const errSpan = document.createElement("span");
     errSpan.className = "bale-enc-error";
     errSpan.textContent = warningText;
+
+    if (warningText === CONSTANTS.MESSAGES.OLD_PRIVATE_KEY_LOST) {
+      const restoreBtn = document.createElement("button");
+      restoreBtn.type = "button";
+      restoreBtn.className = "bale-enc-restore-link";
+      restoreBtn.textContent = "📤 بازیابی پشتیبان";
+      restoreBtn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        try {
+          chrome.runtime.sendMessage({ action: "open_popup", tab: "keys" });
+        } catch {}
+      };
+      errSpan.appendChild(document.createTextNode(" "));
+      errSpan.appendChild(restoreBtn);
+    }
 
     this.mountUI(el, errSpan, ciphertext || el.dataset.baleEncCiphertext || "");
     el.dataset.baleEncFailed = "true";

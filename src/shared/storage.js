@@ -2,14 +2,11 @@ import { CONSTANTS } from './constants.js';
 
 const CHATS_KEY = CONSTANTS.STORAGE_KEYS.ENCRYPTED_CHATS;
 const TERMINATED_SESSIONS_KEY = CONSTANTS.STORAGE_KEYS.TERMINATED_SESSIONS;
+const RECOVERED_KEYS_KEY = CONSTANTS.STORAGE_KEYS.RECOVERED_PEER_KEYS;
 
 export class StorageManager {
-  // صف انحصاری درون‌پردازشی برای جلوگیری از شرایط مسابقه (Race Condition) در Read-Modify-Write
   static _mutex = Promise.resolve();
 
-  /**
-   * اجرای سریال و اتمیک عملیات ذخیره‌سازی هم در داخل تب/پاپ‌آپ جاری و هم بین تب‌ها (با Web Locks در صورت پشتیبانی).
-   */
   static async _withLock(lockName, fn) {
     const runInProcessQueue = () => {
       const next = this._mutex.catch(() => {}).then(fn);
@@ -24,10 +21,6 @@ export class StorageManager {
     return runInProcessQueue();
   }
 
-  /**
-   * دریافت لیست تمام چت‌های رمزنگاری‌شده
-   * ساختار: { "messenger_uid": { messenger, uid, displayName, mode, password?, passwordHistory?, peerKeyHistory?, fingerprint, enabled, ... } }
-   */
   static async getEncryptedChats() {
     const res = await chrome.storage.local.get(CHATS_KEY);
     return res[CHATS_KEY] || {};
@@ -38,9 +31,6 @@ export class StorageManager {
     return chats[`${messenger}_${uid}`] || null;
   }
 
-  /**
-   * ساخت لیست تاریخچه کلیدهای تاییدشده قبلی مخاطب (برای بازخوانی پیام‌های قدیمی پس از تعویض کلید).
-   */
   static buildUpdatedPeerKeyHistory(existing, incomingHistory = null) {
     const baseList = Array.isArray(incomingHistory)
       ? incomingHistory.slice()
@@ -66,9 +56,6 @@ export class StorageManager {
     return baseList.slice(-20);
   }
 
-  /**
-   * ساخت لیست تاریخچه پسوردهای قبلی چت (برای رمزگشایی پیام‌های قدیمی پس از تغییر پسورد).
-   */
   static buildUpdatedPasswordHistory(existing, newPassword) {
     const history = Array.isArray(existing?.passwordHistory)
       ? existing.passwordHistory.filter((p) => typeof p === "string" && p.length > 0)
@@ -91,11 +78,6 @@ export class StorageManager {
     return history.slice(-20);
   }
 
-  /**
-   * ذخیره یا بروزرسانی تنظیمات یک چت (اتمیک و ایمن در برابر هم‌زمانی).
-   * پسوردها و کلیدهای تاییدشده قبلی در passwordHistory و peerKeyHistory نگهداری می‌شوند
-   * تا پیام‌های قدیمی همچنان قابل رمزگشایی باشند، در حالی که ارسال پیام جدید فقط با کلید/رمز جدید انجام می‌شود.
-   */
   static async saveChatConfig(
     messenger,
     uid,
@@ -136,7 +118,6 @@ export class StorageManager {
         passwordHistory
       };
 
-      // حفظ پسورد فعلی و تاریخچه پسوردهای قبلی برای خواندن پیام‌های قدیمی PARDAG1
       if (typeof password === "string" && password.length > 0) {
         next.password = password;
       } else if (existing.password) {
@@ -200,6 +181,81 @@ export class StorageManager {
       const key = `${messenger}_${uid}`;
       delete chats[key];
       await chrome.storage.local.set({ [CHATS_KEY]: chats });
+    });
+  }
+
+  static async resetRsaChatsForIdentityRotation() {
+    return this._withLock("bale_e2ee_chats_lock", async () => {
+      const chats = await this.getEncryptedChats();
+      let resetCount = 0;
+
+      for (const [key, existing] of Object.entries(chats)) {
+        if (!existing) continue;
+        const mode = existing.mode || (existing.password ? "password" : "rsa");
+        if (mode !== "rsa") continue;
+
+        const peerKeyHistory = this.buildUpdatedPeerKeyHistory(existing);
+        chats[key] = {
+          ...existing,
+          handshakeState: CONSTANTS.HANDSHAKE_STATES.EXPIRED,
+          sessionId: null,
+          peerPublicKey: null,
+          peerSigningPublicKey: null,
+          peerEcdhPublicKey: null,
+          peerFingerprint: null,
+          pendingCandidate: null,
+          verified: false,
+          keyChanged: false,
+          announcedFor: null,
+          peerKeyHistory,
+          updatedAt: Date.now()
+        };
+        resetCount += 1;
+      }
+
+      if (resetCount > 0) {
+        await chrome.storage.local.set({ [CHATS_KEY]: chats });
+      }
+      return resetCount;
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // کلیدهای تاریخی بازیابی‌شده از پیام‌های تبادل کلید چت (فقط خواندنی برای پیام‌های قدیم)
+  // این کلیدها هرگز به عنوان کلید فعال فعلی برای ارسال پیام جدید اعمال نمی‌شوند.
+  // ---------------------------------------------------------------------------
+
+  static async getAllRecoveredPeerKeys() {
+    const res = await chrome.storage.local.get(RECOVERED_KEYS_KEY);
+    return res[RECOVERED_KEYS_KEY] || {};
+  }
+
+  static async getRecoveredPeerKeys(messenger, uid) {
+    const all = await this.getAllRecoveredPeerKeys();
+    const list = all[`${messenger}_${uid}`];
+    return Array.isArray(list) ? list : [];
+  }
+
+  static async saveRecoveredPeerKey(messenger, uid, entry) {
+    if (!uid || !entry || !entry.fingerprint || !entry.signingPublicKeySpki) return null;
+    return this._withLock("bale_e2ee_recovered_keys_lock", async () => {
+      const all = await this.getAllRecoveredPeerKeys();
+      const key = `${messenger}_${uid}`;
+      const list = Array.isArray(all[key]) ? all[key].slice() : [];
+
+      if (!list.some((item) => item && item.fingerprint === entry.fingerprint)) {
+        list.push({
+          fingerprint: entry.fingerprint,
+          signingPublicKeySpki: entry.signingPublicKeySpki,
+          encryptionPublicKeySpki: entry.encryptionPublicKeySpki || null,
+          ecdhPublicKeySpki: entry.ecdhPublicKeySpki || null,
+          recoveredAt: Date.now(),
+          timestamp: entry.timestamp || 0
+        });
+        all[key] = list.slice(-25);
+        await chrome.storage.local.set({ [RECOVERED_KEYS_KEY]: all });
+      }
+      return all[key];
     });
   }
 
@@ -402,8 +458,6 @@ export class StorageManager {
   static async saveIdentity(identity) {
     return this._withLock("bale_e2ee_identity_storage_lock", async () => {
       const existing = await this.getIdentity();
-      // اگر قبلاً هویت معتبری با اثر انگشت متفاوت ذخیره شده بود، کلید خصوصی قبلی را
-      // در تاریخچه هویت نگه می‌داریم تا پیام‌های قدیمی رمزنگاری‌شده با کلید قبلی قابل رمزگشایی بمانند.
       if (
         existing &&
         existing.fingerprint &&
@@ -498,5 +552,17 @@ export class StorageManager {
         [CONSTANTS.STORAGE_KEYS.PENDING_PEERS]: peers
       });
     });
+  }
+
+  // ---------------------------------------------------------------------------
+  // تنظیمات مهلت زمانی تبادل کلید و پشتیبان‌گیری رمزنگاری‌شده هویت (Export / Import)
+  // ---------------------------------------------------------------------------
+
+  static async getKeyExchangeTtlMinutes() {
+    return Math.round(CONSTANTS.KEY_EXCHANGE_TTL_MS / 60000);
+  }
+
+  static async getKeyExchangeTtlMs() {
+    return CONSTANTS.KEY_EXCHANGE_TTL_MS;
   }
 }

@@ -107,10 +107,11 @@
       if (!field) throw new Error("invalid field");
 
       if (wire === 0) {
-        skipVarint(bytes, state);
+        const value = readVarint(bytes, state);
         fields.push({
           field,
           wire,
+          value,
           raw: bytes.subarray(start, state.i)
         });
         continue;
@@ -456,10 +457,131 @@
     }
   };
 
+  function findSubVarint(fields, fieldNumber) {
+    const f = findField(fields, fieldNumber, 2);
+    if (!f || !f.data || f.data.length === 0) return null;
+    try {
+      const sub = parseFields(f.data);
+      const inner = findField(sub, 1, 0);
+      return inner ? inner.value : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function detectPeerTypeFromEntity(entity) {
+    const uidField = findField(entity, 1, 0);
+    if (!uidField || uidField.value === undefined || uidField.value === null) {
+      return null;
+    }
+    const uid = String(uidField.value);
+    if (!uid || uid === "0") return null;
+
+    // Group / Channel: f18.f1 === 2 (group), f18.f1 === 3 (channel)
+    const f18Val = findSubVarint(entity, 18);
+    if (f18Val === 2) return { uid, chatType: "group" };
+    if (f18Val === 3) return { uid, chatType: "channel" };
+
+    // User / Bot: f5 is username submessage (wire 2)
+    const f5Msg = findField(entity, 5, 2);
+    if (f5Msg) {
+      const isBotFlag = findSubVarint(entity, 9);
+      const userType = findSubVarint(entity, 11);
+      if (isBotFlag === 1 || userType === 4) {
+        return { uid, chatType: "bot" };
+      }
+      if (userType === 1) {
+        return { uid, chatType: "private" };
+      }
+    }
+
+    return null;
+  }
+
+  function inspectIncomingBytes(bytes) {
+    if (!bytes || bytes.length < 8 || bytes.length > MAX_INSPECT_LENGTH) return;
+    try {
+      const outer = parseFields(bytes);
+      const f1 = findField(outer, 1, 2);
+      if (!f1) return;
+      const inner1 = parseFields(f1.data);
+      const f2 = findField(inner1, 2, 2);
+      if (!f2) return;
+      const inner2 = parseFields(f2.data);
+      for (const item of inner2) {
+        if (item.wire !== 2 || !item.data || item.data.length < 4) continue;
+        try {
+          const entity = parseFields(item.data);
+          const detected = detectPeerTypeFromEntity(entity);
+          if (detected) {
+            window.postMessage(
+              {
+                type: "BALE_ENC_PEER_TYPE",
+                uid: detected.uid,
+                chatType: detected.chatType
+              },
+              window.location.origin
+            );
+          }
+        } catch {
+          // آیتم غیرمرتبط
+        }
+      }
+    } catch {
+      // فریم غیرمرتبط یا غیرپروتوباف را نادیده می‌گیریم.
+    }
+  }
+
+  function handleIncomingMessage(event) {
+    const data = event?.data;
+    if (!data) return;
+
+    if (typeof Blob !== "undefined" && data instanceof Blob) {
+      if (data.size > MAX_INSPECT_LENGTH) return;
+      data.arrayBuffer().then((buf) => {
+        inspectIncomingBytes(new Uint8Array(buf));
+      }).catch(() => {});
+      return;
+    }
+
+    const frame = getFrameBytes(data);
+    if (frame) {
+      inspectIncomingBytes(frame.bytes);
+    }
+  }
+
+  const observedSockets = new WeakSet();
+  function attachSocketObserver(ws) {
+    if (!ws || observedSockets.has(ws)) return;
+    observedSockets.add(ws);
+    try {
+      ws.addEventListener("message", handleIncomingMessage);
+    } catch {}
+  }
+
+  const originalGuardedSend = guardedSend;
+  const sendWithObserver = function (data) {
+    attachSocketObserver(this);
+    return originalGuardedSend.apply(this, arguments);
+  };
+
   try {
-    proto.send = guardedSend;
+    proto.send = sendWithObserver;
   } catch {
     return;
+  }
+
+  try {
+    const GuardedWebSocket = new Proxy(NativeWebSocket, {
+      construct(target, args, newTarget) {
+        const ws = Reflect.construct(target, args, newTarget);
+        attachSocketObserver(ws);
+        return ws;
+      }
+    });
+    window.WebSocket = GuardedWebSocket;
+  } catch {
+    // در صورت عدم امکان Proxy، attachSocketObserver در send فعال است.
   }
 
   try {

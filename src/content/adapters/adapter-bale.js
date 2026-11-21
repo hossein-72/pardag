@@ -21,6 +21,41 @@ const NON_CHAT_ROUTES = new Set([
 ]);
 
 export class BaleAdapter extends MessengerAdapter {
+  constructor() {
+    super();
+    // کش نوع گفتگوهای غیرکانال (شخصی، گروه، ربات) از لایه WebSocket؛
+    // کانال‌ها عمداً کش نمی‌شوند تا با مشاهده کانال‌های متعدد حافظه اشغال نشود.
+    this.wsPeerTypes = new Map();
+    this.activeChannelUid = null;
+
+    if (typeof window !== "undefined") {
+      window.addEventListener("message", (event) => {
+        if (event.origin !== window.location.origin) return;
+        const data = event.data;
+        if (!data || data.type !== "BALE_ENC_PEER_TYPE") return;
+        const uid = data.uid ? String(data.uid).trim() : "";
+        const chatType = data.chatType;
+        if (!uid) return;
+
+        if (chatType === "channel") {
+          this.activeChannelUid = uid;
+          return;
+        }
+
+        if (chatType === "private" || chatType === "group" || chatType === "bot") {
+          if (this.activeChannelUid === uid) {
+            this.activeChannelUid = null;
+          }
+          if (this.wsPeerTypes.size >= 500 && !this.wsPeerTypes.has(uid)) {
+            const firstKey = this.wsPeerTypes.keys().next().value;
+            if (firstKey !== undefined) this.wsPeerTypes.delete(firstKey);
+          }
+          this.wsPeerTypes.set(uid, chatType);
+        }
+      });
+    }
+  }
+
   getName() {
     return "bale";
   }
@@ -122,6 +157,88 @@ export class BaleAdapter extends MessengerAdapter {
     }
   }
 
+
+  /**
+   * تشخیص نوع گفتگوی فعال در بله: "private" | "group" | "channel" | "bot" | "none"
+   */
+  getChatType() {
+    try {
+      if (this.isNonChatView()) return "none";
+      const chatId = this.getActiveChatId();
+      if (!chatId) return "none";
+
+      const href = window.location.href.toLowerCase();
+      if (/[?&#/](?:type|peer_type)=channel/.test(href) || /\/channel\//i.test(href)) {
+        return "channel";
+      }
+      if (/[?&#/](?:type|peer_type)=bot/.test(href) || /\/bot\//i.test(href)) {
+        return "bot";
+      }
+      if (/[?&#/](?:type|peer_type)=group/.test(href) || /\/group\//i.test(href)) {
+        return "group";
+      }
+
+      const peerAttrEl = document.querySelector("[data-peer-type], [data-chat-type]");
+      const attrType = (
+        peerAttrEl?.getAttribute("data-peer-type") ||
+        peerAttrEl?.getAttribute("data-chat-type") ||
+        ""
+      ).toLowerCase();
+      if (attrType.includes("channel")) return "channel";
+      if (attrType.includes("bot")) return "bot";
+      if (attrType.includes("group")) return "group";
+      if (attrType.includes("private") || attrType.includes("user")) return "private";
+
+      const uidStr = String(chatId);
+      if (this.activeChannelUid === uidStr) return "channel";
+      if (this.wsPeerTypes.has(uidStr)) return this.wsPeerTypes.get(uidStr);
+
+      const header = this.getHeaderElement();
+      const headerText = (header?.innerText || header?.textContent || "").trim();
+
+      // ۱. تشخیص کانال (وجود واژه دنبال‌کننده/مشترک/کانال یا نبود کادر ورودی پیام در گفتگوی باز)
+      if (
+        /(\d[\d\s,٬۰-۹]*\s*(?:دنبال[\s\u200c]?کننده|مشترک|subscriber)s?)|(?:^|\s)(?:کانال|channel)(?:\s|$)/i.test(
+          headerText
+        )
+      ) {
+        return "channel";
+      }
+
+      // ۲. تشخیص ربات
+      if (
+        /(?:^|\s)(?:ربات|bot)(?:\s|$)/i.test(headerText) ||
+        /@[a-z0-9_]+bot\b/i.test(headerText)
+      ) {
+        return "bot";
+      }
+
+      // ۳. تشخیص گروه (تعداد عضو/اعضا/نفر در هدر)
+      if (
+        /(\d[\d\s,٬۰-۹]*\s*(?:عضو|اعضا|نفر|member)s?)|(?:^|\s)(?:گروه|group)(?:\s|$)/i.test(
+          headerText
+        )
+      ) {
+        return "group";
+      }
+
+      // اگر چت باز است ولی کادر ورودی پیام وجود ندارد و دکمه عضویت/بی‌صدا/شروع دیده می‌شود، کانال یا ربات است
+      const inputEl = this.getInputElement();
+      if (!inputEl) {
+        return "channel";
+      }
+
+      // اگر هدر چت هنوز رندر نشده باشد و نوع گفتگو از وب‌سوکت نرسیده باشد، منتظر می‌مانیم
+      if (!headerText) {
+        return "none";
+      }
+
+      return "private";
+    } catch {
+      return "none";
+    }
+  }
+
   getActiveChatDisplayName() {
     try {
       const header = this.getHeaderElement();
@@ -175,9 +292,47 @@ export class BaleAdapter extends MessengerAdapter {
   }
 
   getHeaderElement() {
-    return document.querySelector(
+    const inputEl = this.getInputElement();
+    const inputRect = inputEl?.getBoundingClientRect?.();
+
+    const candidates = document.querySelectorAll(
       'header, [class*="ChatHeader" i], [class*="chat-header" i], [class*="TopBar" i], [class*="top-bar" i], [class*="topbar" i], [class*="middle-header" i], [class*="chat-info" i], [data-testid*="header" i], .chat-top, div[class*="header" i]'
     );
+    for (const el of candidates) {
+      if (!this.isElementVisible(el)) continue;
+      if (el.closest('aside, nav, [class*="sidebar" i], [class*="side-bar" i], [class*="chat-list" i], [class*="chatList" i], [class*="dialog-list" i]')) {
+        continue;
+      }
+      if (inputRect && inputRect.width > 0) {
+        const r = el.getBoundingClientRect();
+        const overlapsHorizontally = r.right > inputRect.left + 20 && r.left < inputRect.right - 20;
+        if (!overlapsHorizontally) continue;
+      }
+      return el;
+    }
+
+    if (inputRect && inputRect.width > 0) {
+      const topEls = document.querySelectorAll("header, div, section");
+      for (const el of topEls) {
+        if (!this.isElementVisible(el)) continue;
+        if (el.closest('aside, nav, [class*="sidebar" i], [class*="chat-list" i], [data-bale-enc-ui="1"]')) continue;
+        const r = el.getBoundingClientRect();
+        if (
+          r.top >= 0 &&
+          r.top <= 110 &&
+          r.height >= 36 &&
+          r.height <= 120 &&
+          r.width >= Math.min(260, inputRect.width * 0.7) &&
+          r.right > inputRect.left + 20 &&
+          r.left < inputRect.right - 20 &&
+          (el.innerText || "").trim().length >= 2
+        ) {
+          return el;
+        }
+      }
+    }
+
+    return null;
   }
 
   getComposerElement() {
@@ -200,39 +355,105 @@ export class BaleAdapter extends MessengerAdapter {
     );
   }
 
+  isElementVisible(el) {
+    if (!el || !el.isConnected) return false;
+    try {
+      const style = window.getComputedStyle(el);
+      if (style.display === "none" || style.visibility === "hidden" || style.pointerEvents === "none") {
+        return false;
+      }
+      const rect = el.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    } catch {
+      return el.offsetParent !== null;
+    }
+  }
+
+  isExcludedComposerButton(el) {
+    if (!el) return true;
+    if ((el.id && el.id.includes("bale-enc")) || el.dataset?.baleEncUi || el.closest?.('[data-bale-enc-ui="1"]')) {
+      return true;
+    }
+    const label = [
+      el.getAttribute?.("aria-label") || "",
+      el.getAttribute?.("title") || "",
+      el.getAttribute?.("data-testid") || "",
+      typeof el.className === "string" ? el.className : ""
+    ].join(" ").toLowerCase();
+    const html = (el.outerHTML || "").toLowerCase();
+    const combined = `${label} ${html}`;
+    return (
+      combined.includes("emoji") ||
+      combined.includes("sticker") ||
+      combined.includes("attach") ||
+      combined.includes("پیوست") ||
+      combined.includes("voice") ||
+      combined.includes("record") ||
+      combined.includes("micro") ||
+      combined.includes("میکروفون") ||
+      combined.includes("ضبط") ||
+      combined.includes("ایموجی") ||
+      combined.includes("استیکر")
+    );
+  }
+
+  findClickableAncestor(target) {
+    if (!target) return null;
+    const el = target.nodeType === Node.TEXT_NODE ? target.parentElement : target;
+    if (!el || !el.closest) return null;
+
+    const direct = el.closest(
+      'button, [role="button"], div[class*="send" i], span[class*="send" i], [class*="send-btn" i], [data-testid*="send" i]'
+    );
+    if (direct) return direct;
+
+    const inputEl = this.getInputElement();
+    let node = el;
+    for (let depth = 0; depth < 6 && node && node !== document.body; depth++, node = node.parentElement) {
+      if (inputEl && (node === inputEl || node.contains(inputEl))) break;
+      try {
+        const style = window.getComputedStyle(node);
+        if (style.cursor === "pointer" && (node.querySelector("svg, img") || node.getAttribute("tabindex") !== null)) {
+          return node;
+        }
+      } catch {}
+    }
+    return null;
+  }
+
   getSendButtonElement() {
     const candidates = document.querySelectorAll(
-      'button[aria-label*="Send" i], button[aria-label*="ارسال" i], button[class*="send" i], [data-testid*="send" i], button[type="submit"], [class*="send-btn" i], [class*="send-button" i], [class*="btn-send" i]'
+      'button[aria-label*="Send" i], button[aria-label*="ارسال" i], [role="button"][aria-label*="Send" i], [role="button"][aria-label*="ارسال" i], button[class*="send" i], [data-testid*="send" i], button[type="submit"], [class*="send-btn" i], [class*="send-button" i], [class*="btn-send" i]'
     );
     for (const btn of candidates) {
-      if (btn.offsetParent !== null && !btn.id?.includes("bale-enc") && !btn.dataset?.baleEncUi) return btn;
+      if (this.isElementVisible(btn) && !this.isExcludedComposerButton(btn)) {
+        return btn;
+      }
     }
 
     const inputEl = this.getInputElement();
-    const composer =
-      this.getComposerElement() ||
-      (inputEl ? inputEl.closest('[class*="composer" i], form, footer, div') : null);
-    const searchRoot = composer?.parentElement || composer || document;
+    let composer = this.getComposerElement();
+    if (!composer && inputEl) {
+      let node = inputEl.parentElement;
+      for (let i = 0; i < 4 && node && node !== document.body; i++, node = node.parentElement) {
+        const rect = node.getBoundingClientRect?.();
+        if (rect && rect.height > 0 && rect.height <= 240 && node.querySelector("button, [role='button'], svg")) {
+          composer = node;
+          if (rect.width > (inputEl.getBoundingClientRect?.()?.width || 0) + 40) break;
+        }
+      }
+    }
 
+    const searchRoot = composer?.parentElement || composer || document;
     if (searchRoot) {
       const clickableElements = searchRoot.querySelectorAll(
-        'button, [role="button"], div[class*="send" i], span[class*="send" i]'
+        'button, [role="button"], div[class*="send" i], span[class*="send" i], [tabindex]'
       );
       for (const el of clickableElements) {
-        if ((el.id && el.id.includes("bale-enc")) || el.dataset?.baleEncUi || el.closest?.('[data-bale-enc-ui="1"]')) continue;
-        if (el.offsetParent === null) continue;
+        if (!this.isElementVisible(el) || this.isExcludedComposerButton(el)) continue;
+        if (inputEl && (el === inputEl || el.contains(inputEl))) continue;
 
-        const html = el.outerHTML.toLowerCase();
-        if (
-          html.includes("emoji") ||
-          html.includes("attach") ||
-          html.includes("پیوست") ||
-          html.includes("voice") ||
-          html.includes("میکروفون")
-        ) {
-          continue;
-        }
-
+        const html = (el.outerHTML || "").toLowerCase();
         if (
           html.includes("send") ||
           html.includes("ارسال") ||
@@ -244,21 +465,34 @@ export class BaleAdapter extends MessengerAdapter {
         }
       }
 
-      if (composer) {
-        const validElements = Array.from(
-          composer.querySelectorAll('button, [role="button"]')
-        ).filter(
-          (b) =>
-            b.offsetParent !== null &&
-            (!b.id || !b.id.includes("bale-enc")) &&
-            !b.dataset?.baleEncUi &&
-            !b.closest?.('[data-bale-enc-ui="1"]') &&
-            !b.matches(
-              '[aria-label*="emoji" i], [aria-label*="attach" i], [aria-label*="پیوست" i], [aria-label*="voice" i], [aria-label*="میکروفون" i]'
-            )
-        );
-        if (validElements.length > 0) {
-          return validElements[validElements.length - 1];
+      const scope = composer || searchRoot;
+      if (scope && inputEl) {
+        const inputRect = inputEl.getBoundingClientRect();
+        const isRtl = window.getComputedStyle(inputEl).direction === "rtl" || document.dir === "rtl";
+        const iconCandidates = Array.from(
+          scope.querySelectorAll('button, [role="button"], div, span')
+        ).filter((b) => {
+          if (!this.isElementVisible(b) || this.isExcludedComposerButton(b)) return false;
+          if (b === inputEl || b.contains(inputEl) || inputEl.contains(b)) return false;
+          if (!b.querySelector("svg")) return false;
+          const r = b.getBoundingClientRect();
+          if (r.width > 90 || r.height > 90) return false;
+          const isClickable =
+            b.tagName === "BUTTON" ||
+            b.getAttribute("role") === "button" ||
+            window.getComputedStyle(b).cursor === "pointer";
+          if (!isClickable) return false;
+          const vAligned = Math.abs(r.bottom - inputRect.bottom) < 70 || Math.abs(r.top - inputRect.top) < 70;
+          return vAligned;
+        });
+
+        if (iconCandidates.length > 0) {
+          iconCandidates.sort((a, b) => {
+            const ra = a.getBoundingClientRect().left;
+            const rb = b.getBoundingClientRect().left;
+            return isRtl ? ra - rb : rb - ra;
+          });
+          return iconCandidates[0];
         }
       }
     }
@@ -275,23 +509,11 @@ export class BaleAdapter extends MessengerAdapter {
       return true;
     }
 
-    const btn = target.closest(
-      'button, [role="button"], div[class*="send" i], [class*="send-btn" i], [data-testid*="send" i]'
-    );
-    if (!btn) return false;
-    if ((btn.id && btn.id.includes("bale-enc")) || btn.dataset?.baleEncUi || btn.closest?.('[data-bale-enc-ui="1"]')) return false;
+    const btn = this.findClickableAncestor(target);
+    if (!btn || !this.isElementVisible(btn)) return false;
+    if (this.isExcludedComposerButton(btn)) return false;
 
-    const html = btn.outerHTML.toLowerCase();
-    if (
-      html.includes("emoji") ||
-      html.includes("attach") ||
-      html.includes("پیوست") ||
-      html.includes("voice") ||
-      html.includes("میکروفون")
-    ) {
-      return false;
-    }
-
+    const html = (btn.outerHTML || "").toLowerCase();
     if (
       html.includes("send") ||
       html.includes("ارسال") ||
@@ -307,15 +529,20 @@ export class BaleAdapter extends MessengerAdapter {
       const btnRect = btn.getBoundingClientRect();
       const inputRect = inputEl.getBoundingClientRect();
       const verticallyAligned =
-        Math.abs(btnRect.bottom - inputRect.bottom) < 60 ||
-        Math.abs(btnRect.top - inputRect.top) < 60;
+        Math.abs(btnRect.bottom - inputRect.bottom) < 70 ||
+        Math.abs(btnRect.top - inputRect.top) < 70;
       const horizontallyNear =
-        Math.abs(btnRect.right - inputRect.left) < 120 ||
-        Math.abs(btnRect.left - inputRect.right) < 120;
+        btnRect.left <= inputRect.right + 220 &&
+        btnRect.right >= inputRect.left - 220;
 
-      if (verticallyAligned && horizontallyNear && btn.querySelector("svg")) {
-        const isSendSide = btnRect.left <= inputRect.left + 40;
-        if (isSendSide) return true;
+      if (
+        verticallyAligned &&
+        horizontallyNear &&
+        btnRect.width <= 90 &&
+        btnRect.height <= 90 &&
+        btn.querySelector("svg, img")
+      ) {
+        return true;
       }
     }
 
@@ -362,12 +589,106 @@ export class BaleAdapter extends MessengerAdapter {
 
   triggerClick(element) {
     if (!element) return;
-    const opts = { bubbles: true, cancelable: true, view: window, buttons: 1 };
-    element.dispatchEvent(new PointerEvent("pointerdown", opts));
-    element.dispatchEvent(new MouseEvent("mousedown", opts));
-    element.dispatchEvent(new PointerEvent("pointerup", opts));
-    element.dispatchEvent(new MouseEvent("mouseup", opts));
-    element.click();
+    const mouseOpts = { bubbles: true, cancelable: true, view: window, button: 0, buttons: 1 };
+    const pointerOpts = {
+      ...mouseOpts,
+      pointerId: 1,
+      pointerType: "mouse",
+      isPrimary: true
+    };
+    element.dispatchEvent(new PointerEvent("pointerdown", pointerOpts));
+    element.dispatchEvent(new MouseEvent("mousedown", mouseOpts));
+    element.dispatchEvent(new PointerEvent("pointerup", pointerOpts));
+    element.dispatchEvent(new MouseEvent("mouseup", mouseOpts));
+    if (typeof element.click === "function") {
+      element.click();
+    } else {
+      element.dispatchEvent(new MouseEvent("click", mouseOpts));
+    }
+  }
+
+  cancelEditMode(inputEl) {
+    try {
+      const targetInput = inputEl && inputEl.isConnected ? inputEl : this.getInputElement();
+      const inputRect = targetInput?.getBoundingClientRect?.();
+      const composer = this.getComposerElement();
+      const searchRoot = composer?.parentElement || composer || document;
+
+      // جستجوی دقیق آیکون بستن بله (svg[aria-label="Close-icon"] یا use[href="#bi-Close"]) و کلیک روی والد قابل کلیک آن
+      const closeIconCandidates = document.querySelectorAll(
+        'svg[aria-label="Close-icon"], svg[aria-label*="close" i], use[href="#bi-Close"], [aria-label*="Close-icon" i]'
+      );
+      for (const icon of closeIconCandidates) {
+        if (!this.isElementVisible(icon)) continue;
+        if (icon.closest('[data-bale-enc-ui="1"]')) continue;
+        const clickable =
+          icon.closest('button, [role="button"], div[style*="border-radius"], div') ||
+          icon.parentElement ||
+          icon;
+        if (!clickable || !this.isElementVisible(clickable)) continue;
+        if (targetInput && (clickable === targetInput || clickable.contains(targetInput))) continue;
+        const r = clickable.getBoundingClientRect();
+        if (r.width > 64 || r.height > 64) continue;
+        if (!inputRect || ((r.bottom <= inputRect.top + 14) && (inputRect.top - r.top < 160))) {
+          this.triggerClick(clickable);
+          return true;
+        }
+      }
+
+      // جستجوی پشتیبان دکمه بستن/لغو (×) در نوار «ویرایش پیام» بالای کادر متن
+      if (searchRoot) {
+        const candidates = searchRoot.querySelectorAll(
+          'button, [role="button"], [aria-label*="close" i], [aria-label*="cancel" i], [aria-label*="بستن"], [aria-label*="لغو"], [class*="close" i], [class*="cancel" i]'
+        );
+        for (const btn of candidates) {
+          if (!this.isElementVisible(btn) || this.isExcludedComposerButton(btn)) continue;
+          if (targetInput && (btn === targetInput || btn.contains(targetInput))) continue;
+          if (this.isSendButton(btn)) continue;
+          const clickable = btn.tagName.toLowerCase() === "svg" ? (btn.closest('button, [role="button"], div') || btn) : btn;
+          const r = clickable.getBoundingClientRect();
+          if (r.width > 56 || r.height > 56) continue;
+          if (inputRect && (r.bottom <= inputRect.top + 14) && (inputRect.top - r.top < 160)) {
+            this.triggerClick(clickable);
+            return true;
+          }
+        }
+
+        // اگر دکمه × با کلاس هش‌شده و بدون aria-label ساخته شده باشد، نوار «ویرایش پیام» را با متن پیدا می‌کنیم
+        if (inputRect) {
+          const allEls = searchRoot.querySelectorAll("div, section");
+          for (const bar of allEls) {
+            if (!this.isElementVisible(bar)) continue;
+            const txt = (bar.innerText || "").trim();
+            if (!txt.includes("ویرایش") && !txt.toLowerCase().includes("edit")) continue;
+            const br = bar.getBoundingClientRect();
+            if (br.bottom <= inputRect.top + 8 && inputRect.top - br.top < 130 && br.height <= 90) {
+              const barBtn = bar.querySelector('button, [role="button"], svg');
+              if (barBtn) {
+                const clickable = barBtn.closest?.('button, [role="button"]') || barBtn;
+                this.triggerClick(clickable);
+                return true;
+              }
+            }
+          }
+        }
+      }
+
+      if (targetInput) {
+        targetInput.focus();
+        const escOpts = {
+          key: "Escape",
+          code: "Escape",
+          keyCode: 27,
+          which: 27,
+          bubbles: true,
+          cancelable: true,
+          view: window
+        };
+        targetInput.dispatchEvent(new KeyboardEvent("keydown", escOpts));
+        targetInput.dispatchEvent(new KeyboardEvent("keyup", escOpts));
+      }
+    } catch {}
+    return false;
   }
 
   triggerEnter(element) {
@@ -653,6 +974,15 @@ export class BaleAdapter extends MessengerAdapter {
     }
 
     inputEl.focus();
+    try {
+      const sel = window.getSelection();
+      if (sel) {
+        const range = document.createRange();
+        range.selectNodeContents(inputEl);
+        sel.removeAllRanges();
+        sel.addRange(range);
+      }
+    } catch {}
     document.execCommand("selectAll", false, null);
 
     let success = false;

@@ -11,6 +11,7 @@ class ContentController {
   constructor(adapter) {
     this.adapter = adapter;
     this.currentChatId = null;
+    this.currentChatType = "none";
     this.currentChatConfig = null;
     this.currentChatDisplayName = "";
     this.pendingPeer = null;
@@ -28,6 +29,7 @@ class ContentController {
     this.lastSendAt = 0;
     this.lastUserTypingAt = 0;
     this.keyExchangeChain = Promise.resolve();
+    this.keyExchangeTtlMs = CONSTANTS.KEY_EXCHANGE_TTL_MS;
 
     // وضعیت پیش‌نویس محلی
     this.draftSaveTimer = null;
@@ -48,6 +50,30 @@ class ContentController {
     this.draftUserTypedSinceOpen = false;
     this.draftEditModeActive = false;
     this.draftLastKnown = { chatId: null, text: "", displayName: "" };
+    this.navIntervalId = null;
+    this.messageObserver = null;
+    this.contextInvalidated = false;
+  }
+
+  isContextInvalidated(err = null) {
+    const msg = String(err?.message || err || "");
+    if (
+      this.contextInvalidated ||
+      !chrome?.runtime?.id ||
+      msg.includes("Extension context invalidated")
+    ) {
+      this.contextInvalidated = true;
+      if (this.navIntervalId) {
+        clearInterval(this.navIntervalId);
+        this.navIntervalId = null;
+      }
+      if (this.messageObserver) {
+        this.messageObserver.disconnect();
+        this.messageObserver = null;
+      }
+      return true;
+    }
+    return false;
   }
 
   async init() {
@@ -56,6 +82,7 @@ class ContentController {
     );
 
     await this.loadTerminatedSessions();
+    this.keyExchangeTtlMs = await StorageManager.getKeyExchangeTtlMs();
     this.publishDraftGuardChats();
     await this.syncChatState();
     this.setupNavigationObservers();
@@ -146,9 +173,11 @@ class ContentController {
     const previousUid = this.currentChatId;
     const uid = this.adapter.getActiveChatId();
     this.currentChatId = uid;
+    this.currentChatType = uid ? (this.adapter.getChatType?.() || "private") : "none";
     const isChatSwitch = previousUid !== uid;
 
     await this.loadTerminatedSessions();
+    this.keyExchangeTtlMs = await StorageManager.getKeyExchangeTtlMs();
 
     if (uid) {
       this.currentChatConfig = await StorageManager.getChatConfig(
@@ -183,7 +212,7 @@ class ContentController {
   }
 
   async checkPendingHandshakeExpiration() {
-    if (!this.currentChatId) return;
+    if (!this.currentChatId || this.currentChatType !== "private") return;
     const messenger = this.getMessenger();
     const uid = this.currentChatId;
     const now = Date.now();
@@ -194,7 +223,7 @@ class ContentController {
 
     if (candidate) {
       const ts = Number(candidate.peerKeyTimestamp) || 0;
-      if (!ts || now - ts > CONSTANTS.KEY_EXCHANGE_TTL_MS) {
+      if (!ts || now - ts > this.keyExchangeTtlMs) {
         await this.expireTargetPendingRequest(candidate, false);
       }
     }
@@ -205,7 +234,7 @@ class ContentController {
       this.currentChatConfig.handshakeState === CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK
     ) {
       const announcedAt = Number(this.currentChatConfig.lastAnnouncedAt) || 0;
-      if (announcedAt > 0 && now - announcedAt > CONSTANTS.KEY_EXCHANGE_TTL_MS) {
+      if (announcedAt > 0 && now - announcedAt > this.keyExchangeTtlMs) {
         await this.recordSessionTerminated(
           uid,
           this.currentChatConfig.fingerprint || "",
@@ -227,7 +256,7 @@ class ContentController {
   }
 
   async expireTargetPendingRequest(candidate = null, showToast = true) {
-    if (!this.currentChatId) return;
+    if (!this.currentChatId || this.currentChatType !== "private") return;
     const messenger = this.getMessenger();
     const uid = this.currentChatId;
     const targetCandidate =
@@ -280,6 +309,8 @@ class ContentController {
 
   getUiCallbacks() {
     return {
+      ttlMs: this.keyExchangeTtlMs,
+      chatType: this.currentChatType,
       onToggle: (newState) => {
         if (!this.currentChatConfig) return;
         this.currentChatConfig.enabled = newState;
@@ -343,7 +374,12 @@ class ContentController {
   }
 
   openPopupForCurrentChat(tab = "add-chat") {
-    if (!this.currentChatId) return;
+    if (
+      !this.currentChatId ||
+      (this.currentChatType !== "private" && this.currentChatType !== "group")
+    ) {
+      return;
+    }
 
     try {
       chrome.runtime.sendMessage({
@@ -358,12 +394,13 @@ class ContentController {
   }
 
   notifyPendingPeer() {
+    if (this.currentChatType !== "private") return;
     const candidate =
       (this.currentChatConfig && this.currentChatConfig.pendingCandidate) ||
       this.pendingPeer;
     if (!candidate) return;
 
-    if (CryptoEngine.isKeyExchangeExpired({ timestamp: candidate.peerKeyTimestamp })) {
+    if (CryptoEngine.isKeyExchangeExpired({ timestamp: candidate.peerKeyTimestamp }, this.keyExchangeTtlMs)) {
       this.expireTargetPendingRequest(candidate, false).catch(() => {});
       return;
     }
@@ -400,6 +437,10 @@ class ContentController {
 
   async startKeyExchangeProcess(isRetry = false) {
     if (!this.currentChatId) return false;
+    if (this.currentChatType !== "private") {
+      ToastUI.show("تبادل کلید RSA فقط در چت‌های خصوصی ۱:۱ پشتیبانی می‌شود. در گروه‌ها از کلید مشترک استفاده کنید.", "warning", 5500);
+      return false;
+    }
     if (this.handshakeInFlight || this.isSendingControl || this.isEncryptingAndSending) {
       return false;
     }
@@ -411,7 +452,7 @@ class ContentController {
       !isRetry &&
       existingPending &&
       existingPending.peerPublicKey &&
-      !CryptoEngine.isKeyExchangeExpired({ timestamp: existingPending.peerKeyTimestamp })
+      !CryptoEngine.isKeyExchangeExpired({ timestamp: existingPending.peerKeyTimestamp }, this.keyExchangeTtlMs)
     ) {
       return this.approvePeerKeyAndSendAck(existingPending);
     }
@@ -468,7 +509,7 @@ class ContentController {
   }
 
   async enableRsaForCurrentChat() {
-    if (!this.currentChatId) return;
+    if (!this.currentChatId || this.currentChatType !== "private") return;
 
     const pending =
       (this.currentChatConfig && this.currentChatConfig.pendingCandidate) ||
@@ -621,7 +662,7 @@ class ContentController {
       return false;
     }
 
-    if (CryptoEngine.isKeyExchangeExpired({ timestamp: pending.peerKeyTimestamp })) {
+    if (CryptoEngine.isKeyExchangeExpired({ timestamp: pending.peerKeyTimestamp }, this.keyExchangeTtlMs)) {
       await this.expireTargetPendingRequest(pending, true);
       return false;
     }
@@ -813,9 +854,19 @@ class ContentController {
       }
 
       const sendBtn = this.adapter.getSendButtonElement();
-      if (sendBtn) {
+      if (sendBtn && !sendBtn.disabled && sendBtn.getAttribute("aria-disabled") !== "true") {
         this.adapter.triggerClick(sendBtn);
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        const activeInput = inputEl.isConnected ? inputEl : this.adapter.getInputElement();
+        if (activeInput) {
+          const stillInBox = (this.adapter.getInputValue(activeInput) || "").trim();
+          if (CONSTANTS.stripFormatting(stillInBox).trim() === text.trim()) {
+            activeInput.focus();
+            this.adapter.triggerEnter(activeInput);
+          }
+        }
       } else {
+        inputEl.focus();
         this.adapter.triggerEnter(inputEl);
       }
       this.lastSendAt = Date.now();
@@ -906,7 +957,7 @@ class ContentController {
       (Array.isArray(identity.history) &&
         identity.history.some((h) => h && h.fingerprint === fingerprint));
 
-    const isExpiredByTime = CryptoEngine.isKeyExchangeExpired(verifiedBundle);
+    const isExpiredByTime = CryptoEngine.isKeyExchangeExpired(verifiedBundle, this.keyExchangeTtlMs);
 
     if (isOwn) {
       if (isExpiredByTime && verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.SYN) {
@@ -927,12 +978,28 @@ class ContentController {
       return;
     }
 
-    if (!this.currentChatId) return;
+    if (!this.currentChatId || this.currentChatType !== "private") {
+      this.renderKeyExchangeNotice(el, CONSTANTS.MESSAGES.KEY_EXCHANGE_PREVIEW, text);
+      return;
+    }
 
     const messenger = this.getMessenger();
     const uid = this.currentChatId;
     const existing = await StorageManager.getChatConfig(messenger, uid);
     const sessionId = verifiedBundle.sessionId || "";
+
+    // ذخیره کلید عمومی تاییدشده از تاریخچه چت در مخزن فقط-خواندنی (برای بازیابی پیام‌های قدیمی پس از نصب مجدد)
+    // بدون اینکه این کلید قدیمی به عنوان کلید فعال فعلی برای ارسال پیام جدید اعمال شود.
+    if (verifiedBundle.role !== CONSTANTS.HANDSHAKE_ROLES.REJECT) {
+      await StorageManager.saveRecoveredPeerKey(messenger, uid, {
+        fingerprint,
+        signingPublicKeySpki: verifiedBundle.signingPublicKeySpki,
+        encryptionPublicKeySpki: verifiedBundle.encryptionPublicKeySpki,
+        ecdhPublicKeySpki: verifiedBundle.ecdhPublicKeySpki || null,
+        timestamp: verifiedBundle.timestamp || 0
+      });
+      this.retryFailedMessages().catch(() => {});
+    }
 
     const isOlderThanCurrentActiveKey = Boolean(
       verifiedBundle.timestamp &&
@@ -981,7 +1048,11 @@ class ContentController {
         this.terminatedSessions[`${uid}:${fingerprint}:${sessionId}`] ||
         this.terminatedSessions[`${uid}:SESSION:${sessionId}`];
       const notice =
-        termRecord?.reason === "completed"
+        verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.ACK
+          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_ACK
+          : verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.REJECT
+          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_REJECT
+          : termRecord?.reason === "completed"
           ? CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_SYN
           : termRecord?.reason?.includes("expired")
           ? CONSTANTS.MESSAGES.KEY_EXCHANGE_EXPIRED
@@ -1175,6 +1246,7 @@ class ContentController {
   // ---------------------------------------------------------------------------
 
   checkUrlChange() {
+    if (this.isContextInvalidated()) return;
     const currentUid = this.adapter.isNonChatView?.()
       ? null
       : this.adapter.getActiveChatId();
@@ -1184,17 +1256,30 @@ class ContentController {
       currentUid !== this.currentChatId
     ) {
       this.lastUrl = window.location.href;
-      this.syncChatState().catch((err) =>
-        console.warn("[Pardag E2EE] sync failed:", err)
-      );
+      this.syncChatState().catch((err) => {
+        if (this.isContextInvalidated(err)) return;
+        console.warn("[Pardag E2EE] sync failed:", err);
+      });
     }
   }
 
   setupNavigationObservers() {
     window.addEventListener("popstate", () => this.checkUrlChange());
     window.addEventListener("hashchange", () => this.checkUrlChange());
+    window.addEventListener("message", (event) => {
+      if (event.origin !== window.location.origin) return;
+      const data = event.data;
+      if (!data || data.type !== "BALE_ENC_PEER_TYPE") return;
+      if (this.currentChatId && String(data.uid) === String(this.currentChatId)) {
+        if (data.chatType && data.chatType !== this.currentChatType) {
+          this.currentChatType = data.chatType;
+          this.renderLockUI();
+        }
+      }
+    });
 
-    setInterval(() => {
+    this.navIntervalId = setInterval(() => {
+      if (this.isContextInvalidated()) return;
       this.checkUrlChange();
       this.restoreEditInput().catch(() => {});
       this.ensureDraftState().catch(() => {});
@@ -1207,7 +1292,12 @@ class ContentController {
         LockButtonUI.SETTINGS_BUTTON_ID
       );
 
-      if (this.currentChatId && (!hasCornerBadge || !hasSettingsBtn)) {
+      const refreshedType = this.adapter.getChatType?.() || "private";
+      if (refreshedType !== this.currentChatType) {
+        this.currentChatType = refreshedType;
+        this.renderLockUI();
+      }
+      if (this.currentChatId && (this.currentChatType === "private" || this.currentChatType === "group") && (!hasCornerBadge || !hasSettingsBtn)) {
         this.renderLockUI();
       }
     }, 600);
@@ -1215,6 +1305,7 @@ class ContentController {
 
   setupMessageObserver() {
     const observer = new MutationObserver((mutations) => {
+      if (this.isContextInvalidated()) return;
       this.scheduleEditRestore();
 
       if (window.location.href !== this.lastUrl) {
@@ -1264,6 +1355,7 @@ class ContentController {
       }
     });
 
+    this.messageObserver = observer;
     observer.observe(document.body, {
       childList: true,
       subtree: true,
@@ -1483,12 +1575,43 @@ class ContentController {
       return true;
     }
 
+    if (this.adapter.isSendButton?.(target)) {
+      return true;
+    }
+
+    return false;
+  }
+
+  isInChatMessageAction(target) {
+    if (!target || !target.closest) return false;
+    const actionEl = target.closest(
+      'button, [role="button"], [role="menuitem"], li, a, div, span'
+    );
+    const label = [
+      actionEl?.getAttribute?.("aria-label") || "",
+      actionEl?.getAttribute?.("title") || "",
+      (actionEl?.innerText || "").slice(0, 40)
+    ].join(" ").toLowerCase();
+
+    if (
+      /(ویرایش|پاسخ|ریپلای|کپی|فوروارد|بازارسال|پین|سنجاق|edit|reply|copy|forward|pin)/i.test(
+        label
+      )
+    ) {
+      return true;
+    }
+
+    if (target.closest('[role="menu"], [class*="contextMenu" i], [class*="context-menu" i]')) {
+      return true;
+    }
+
     return false;
   }
 
   isPotentialChatExitTarget(target) {
     if (!target || !target.closest) return false;
     if (this.isComposerInteraction(target)) return false;
+    if (this.isInChatMessageAction(target)) return false;
 
     if (
       target.closest(
@@ -1537,6 +1660,10 @@ class ContentController {
     if (!text.trim()) return false;
 
     if (this.draftEditModeActive || this.isEncryptedPayload(text)) {
+      // هنگام کلیک‌های غیرناوبری داخل چت (مثل باز کردن حالت ویرایش)، متن رمزشده بارگذاری‌شده را پاک نکنیم
+      if (reason === "outside") {
+        return false;
+      }
       this.handleDraftLeave(reason);
       return false;
     }
@@ -1860,7 +1987,7 @@ class ContentController {
       ).catch((err) =>
         console.warn("[Pardag E2EE] draft remove failed:", err)
       );
-      if (this.draftStateChatId === snapshot.uid) {
+      if (this.draftStateLoadedFor === snapshot.uid) {
         this.draftStateLocal = null;
       }
       return;
@@ -1966,8 +2093,9 @@ class ContentController {
       CONSTANTS.isKeyExchangeMessage(cleanRaw) &&
       CryptoEngine.parseKeyExchange(cleanRaw)
     ) {
-      this.draftEditModeActive = true;
+      this.draftEditModeActive = false;
       this.setDraftInputValue(inputEl, "");
+      this.adapter.cancelEditMode?.(inputEl);
       ToastUI.show(
         CONSTANTS.MESSAGES.EDIT_KEY_EXCHANGE_CLEARED,
         "info",
@@ -2020,6 +2148,7 @@ class ContentController {
    * اسکن پیام‌ها هم در داخل چت و هم در صفحه خارج از چت (برای پوشاندن پیش‌نمایش لیست چت‌ها).
    */
   scanAllMessages(scanOptions = {}) {
+    if (this.isContextInvalidated()) return;
     const isOutsideChat =
       Boolean(this.adapter.isNonChatView?.()) || !this.currentChatId;
 
@@ -2060,24 +2189,26 @@ class ContentController {
         const { el, rawText } = chatKeyExchangeItems[i];
         const isSupersededInScan = i < latestIndex;
 
-        if (el.dataset.baleEncKeyProcessed !== rawText) {
+        if (el.dataset.baleEncKeyProcessed !== rawText || el.dataset.baleEncDecorated !== "1") {
           el.dataset.baleEncKeyProcessed = rawText;
           this.queueKeyExchange(() =>
             this.handleKeyExchange(rawText, el, {
               isSupersededInScan,
               isInitialHistoryScan: Boolean(scanOptions.isInitialHistoryScan)
             })
-          ).catch((err) =>
-            console.warn("[Pardag E2EE] key exchange error:", err)
-          );
+          ).catch((err) => {
+            if (this.isContextInvalidated(err)) return;
+            console.warn("[Pardag E2EE] key exchange error:", err);
+          });
         }
       }
     }
 
     for (const el of regularMessageElements) {
-      MessageDecorator.processElement(el, this.currentChatConfig).catch((err) =>
-        console.warn("[Pardag E2EE] message decorate error:", err)
-      );
+      MessageDecorator.processElement(el, this.currentChatConfig).catch((err) => {
+        if (this.isContextInvalidated(err)) return;
+        console.warn("[Pardag E2EE] message decorate error:", err);
+      });
     }
   }
 
@@ -2116,39 +2247,64 @@ class ContentController {
       true
     );
 
-    const mouseEvents = ["pointerdown", "mousedown", "pointerup", "mouseup", "click"];
-    mouseEvents.forEach((evtName) => {
+    const mousePreEvents = ["pointerdown", "mousedown", "pointerup", "mouseup"];
+    mousePreEvents.forEach((evtName) => {
       document.addEventListener(
         evtName,
-        async (e) => {
+        (e) => {
           if (!e.isTrusted) return;
+          const target = e.target?.nodeType === Node.TEXT_NODE ? e.target.parentElement : e.target;
+          if (!this.adapter.isSendButton(target)) return;
 
-          if (this.adapter.isSendButton(e.target)) {
-            if (this.isSendingControl || this.isEncryptingAndSending) {
-              e.preventDefault();
-              e.stopImmediatePropagation();
-              return;
-            }
+          if (this.isSendingControl || this.isEncryptingAndSending) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+            return;
+          }
 
+          if (this.shouldIntercept()) {
             const inputEl = this.adapter.getInputElement();
-            if (!inputEl) return;
-
-            if (this.shouldIntercept()) {
-              const rawText = this.adapter.getInputValue(inputEl);
-              if (!rawText) return;
-
+            const rawText = inputEl ? this.adapter.getInputValue(inputEl) : "";
+            if (!rawText) return;
+            // در mousedown از تغییر فوکوس جلوگیری می‌کنیم تا کادر متن blur نشود و click به‌درستی ثبت شود
+            if (evtName === "mousedown") {
               e.preventDefault();
-              e.stopImmediatePropagation();
-
-              if (evtName === "pointerdown" || evtName === "mousedown") {
-                await this.handleSendTrigger(inputEl, rawText, e.target);
-              }
             }
+            // فقط جلوی رسیدن رویداد به بله را می‌گیریم تا رویداد click به‌طور طبیعی تولید و رهگیری شود
+            e.stopImmediatePropagation();
           }
         },
         true
       );
     });
+
+    document.addEventListener(
+      "click",
+      async (e) => {
+        if (!e.isTrusted) return;
+        const target = e.target?.nodeType === Node.TEXT_NODE ? e.target.parentElement : e.target;
+        if (!this.adapter.isSendButton(target)) return;
+
+        if (this.isSendingControl || this.isEncryptingAndSending) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
+
+        const inputEl = this.adapter.getInputElement();
+        if (!inputEl) return;
+
+        if (this.shouldIntercept()) {
+          const rawText = this.adapter.getInputValue(inputEl);
+          if (!rawText) return;
+
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          await this.handleSendTrigger(inputEl, rawText, target);
+        }
+      },
+      true
+    );
 
     document.addEventListener(
       "submit",
@@ -2177,12 +2333,15 @@ class ContentController {
   }
 
   shouldIntercept() {
+    if (this.currentChatType === "channel" || this.currentChatType === "bot" || this.currentChatType === "none") {
+      return false;
+    }
     const config = this.currentChatConfig;
     if (!config || config.enabled === false) return false;
 
     const mode = this.getMode(config);
     if (mode === "password") return Boolean(config.password);
-    if (mode === "rsa") return true;
+    if (mode === "rsa") return this.currentChatType === "private";
     return false;
   }
 
@@ -2255,19 +2414,36 @@ class ContentController {
       MessageDecorator.cachePlaintext(ciphertext, rawText);
       this.setDraftInputValue(inputEl, ciphertext);
 
-      await new Promise((resolve) => setTimeout(resolve, 60));
+      await new Promise((resolve) => setTimeout(resolve, 90));
 
-      const btn =
-        (clickedTarget &&
-          clickedTarget.closest(
-            'button, [role="button"], div[class*="send" i]'
-          )) ||
-        this.adapter.getSendButtonElement();
+      let btn =
+        clickedTarget && clickedTarget.isConnected
+          ? (this.adapter.findClickableAncestor?.(clickedTarget) ||
+            clickedTarget.closest?.(
+              'button, [role="button"], div[class*="send" i], span[class*="send" i], [class*="send-btn" i], [data-testid*="send" i]'
+            ))
+          : null;
+      if (!btn || !btn.isConnected) {
+        btn = this.adapter.getSendButtonElement();
+      }
 
-      if (btn) {
+      if (btn && btn.isConnected && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
         this.adapter.triggerClick(btn);
+        await new Promise((resolve) => setTimeout(resolve, 120));
+        const activeInput = inputEl.isConnected ? inputEl : this.adapter.getInputElement();
+        if (activeInput) {
+          const stillInBox = (this.adapter.getInputValue(activeInput) || "").trim();
+          if (stillInBox === ciphertext.trim()) {
+            activeInput.focus();
+            this.adapter.triggerEnter(activeInput);
+          }
+        }
       } else {
-        this.adapter.triggerEnter(inputEl);
+        const activeInput = inputEl.isConnected ? inputEl : this.adapter.getInputElement();
+        if (activeInput) {
+          activeInput.focus();
+          this.adapter.triggerEnter(activeInput);
+        }
       }
       this.lastSendAt = Date.now();
 
@@ -2315,6 +2491,10 @@ class ContentController {
         IdentityManager.clearCache();
       }
 
+      if (changes[CONSTANTS.STORAGE_KEYS.RECOVERED_PEER_KEYS]) {
+        this.retryFailedMessages().catch(() => {});
+      }
+
       if (
         changes[CONSTANTS.STORAGE_KEYS.ENCRYPTED_CHATS] ||
         changes[CONSTANTS.STORAGE_KEYS.PENDING_PEERS] ||
@@ -2355,6 +2535,7 @@ class ContentController {
 
         sendResponse({
           uid: activeUid,
+          chatType: this.currentChatType,
           displayName: this.adapter.getActiveChatDisplayName(),
           mode: this.currentChatConfig
             ? this.getMode(this.currentChatConfig)
@@ -2402,6 +2583,36 @@ class ContentController {
       if (request.action === "approve_peer_key") {
         if (!request.uid || request.uid === this.currentChatId) {
           this.approvePeerKeyAndSendAck()
+            .then((ok) => sendResponse({ ok }))
+            .catch((err) =>
+              sendResponse({ ok: false, error: err.message || "unknown" })
+            );
+          return true;
+        }
+        sendResponse({ ok: false, error: "chat_not_active" });
+        return true;
+      }
+
+      if (request.action === "sync_after_backup") {
+        IdentityManager.clearCache();
+        MessageDecorator.clearCache();
+        StorageManager.getKeyExchangeTtlMs()
+          .then(async (ms) => {
+            this.keyExchangeTtlMs = ms;
+            await this.loadTerminatedSessions();
+            await this.syncChatState();
+            await this.retryFailedMessages();
+            sendResponse({ ok: true });
+          })
+          .catch((err) =>
+            sendResponse({ ok: false, error: err.message || "unknown" })
+          );
+        return true;
+      }
+
+      if (request.action === "cancel_handshake") {
+        if (!request.uid || request.uid === this.currentChatId) {
+          this.cancelOwnHandshake()
             .then((ok) => sendResponse({ ok }))
             .catch((err) =>
               sendResponse({ ok: false, error: err.message || "unknown" })

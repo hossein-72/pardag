@@ -60,30 +60,46 @@ export const CONSTANTS = {
     IDENTITY: "identityKey",
     IDENTITY_LOCK: "identityKeyLock",
     PENDING_PEERS: "pendingPeerKeys",
+    RECOVERED_PEER_KEYS: "recoveredPeerKeys",
     TERMINATED_SESSIONS: "terminatedKeySessions",
+    KEY_EXCHANGE_TTL_MINUTES: "keyExchangeTtlMinutes",
     DRAFT_PREFIX: "pardagEncDraft:",
     DRAFT_INDEX: "pardagEncDraftIndex"
   },
 
   MESSAGES: {
     DECRYPTED_BADGE: "🔒 پیام رمزنگاری‌شده",
-    DECRYPT_FAILED: "🔒 پیام رمزنگاری‌شده (رمزگشایی ناموفق - کلید نامعتبر)",
+    DECRYPT_FAILED: "🔒 پیام رمزنگاری‌شده (رمزگشایی ناموفق؛ کلید یا رمز عبور معتبر نیست)",
+    OLD_PRIVATE_KEY_LOST:
+      "🔒 پیام رمزنگاری‌شده (کلید خصوصی قبلی با حذف افزونه پاک شده است؛ در صورت داشتن فایل پشتیبان، از بخش «امنیت و پشتیبان‌گیری» بازیابی کنید)",
     UNCONFIGURED_CHAT_WARN: "🔒 پیام رمزنگاری‌شده (این چت در لیست رمزنگاری شما فعال نیست)",
     PREFIX_COLLISION_WARN:
       "متن شما با پیشوند رزروشده رمزنگاری شروع می‌شود. برای جلوگیری از تداخل، پیام ارسال نشد.",
     INVALID_SIGNATURE: "🔒 پیام رمزنگاری‌شده (امضای دیجیتال نامعتبر است)",
     UNKNOWN_SENDER: "🔒 پیام رمزنگاری‌شده (کلید فرستنده شناخته نشده است)",
-    KEY_EXCHANGE_SENT: "🔑 بسته کلید امنیتی شما ارسال شد",
-    KEY_EXCHANGE_SENT_SYN: "🔑 درخواست تبادل کلید شما ارسال شد — منتظر تایید کاربر هدف",
-    KEY_EXCHANGE_SENT_ACK: "✅ کلید شما به اشتراک گذاشته شد — فرایند تبادل کلید به اتمام رسید",
-    KEY_EXCHANGE_SENT_REJECT: "❌ درخواست تبادل کلید رد شد و فرایند پایان یافت",
-    KEY_EXCHANGE_RECEIVED: "🔑 بسته کلید امنیتی مخاطب دریافت شد",
-    KEY_EXCHANGE_RECEIVED_SYN: "🔑 درخواست تبادل کلید از مخاطب دریافت شد (در انتظار تایید شما در پنجره پاپ‌آپ)",
-    KEY_EXCHANGE_RECEIVED_ACK: "✅ مخاطب اشتراک‌گذاری کلید را تایید کرد — فرایند تبادل کلید به اتمام رسید",
-    KEY_EXCHANGE_RECEIVED_REJECT: "❌ مخاطب اشتراک‌گذاری کلید را رد کرد — فرایند تبادل کلید پایان یافت",
-    KEY_EXCHANGE_EXPIRED: "⌛ مهلت زمانی این درخواست تبادل کلید گذشته و به آن پایان داده شده است",
-    KEY_EXCHANGE_HISTORICAL: "🕓 پیام تبادل کلید قدیمی در تاریخچه چت",
-    KEY_EXCHANGE_PREVIEW: "🔑 پیام تبادل کلید",
+    KEEP_KEY_MSG_WARN:
+      "⚠️ این پیام را به هیچ وجه پاک نکنید تا چت قابل بازیابی باشد",
+    KEY_EXCHANGE_SENT:
+      "🔑 بسته کلید امنیتی ارسال شد (پاک نشود)",
+    KEY_EXCHANGE_SENT_SYN:
+      "🔑 درخواست تبادل کلید ارسال شد (حذف نشود)",
+    KEY_EXCHANGE_SENT_ACK:
+      "✅ کلید به اشتراک گذاشته شد (پاک نشود)",
+    KEY_EXCHANGE_SENT_REJECT:
+      "❌ درخواست تبادل کلید رد شد و فرایند پایان یافت",
+    KEY_EXCHANGE_RECEIVED:
+      "🔑 کلید امنیتی مخاطب دریافت شد (پاک نشود)",
+    KEY_EXCHANGE_RECEIVED_SYN:
+      "🔑 درخواست تبادل کلید دریافت شد (حذف نشود)",
+    KEY_EXCHANGE_RECEIVED_ACK:
+      "✅ تبادل کلید تکمیل شد (پاک نشود)",
+    KEY_EXCHANGE_RECEIVED_REJECT:
+      "❌ مخاطب اشتراک‌گذاری کلید را رد کرد — فرایند تبادل کلید پایان یافت",
+    KEY_EXCHANGE_EXPIRED:
+      "⌛ مهلت درخواست تبادل کلید تمام شد (پاک نشود)",
+    KEY_EXCHANGE_HISTORICAL:
+      "🕓 کلید قدیمی چت (پاک نشود)",
+    KEY_EXCHANGE_PREVIEW: "🔑 پیام تبادل کلید (پاک نشود)",
     KEY_EXCHANGE_INVALID: "⚠️ پیام تبادل کلید نامعتبر است",
     KEY_EXCHANGE_CHAT_MISMATCH: "⚠️ پیام تبادل کلید متعلق به این چت نیست",
     WAITING_PEER_KEY: "درخواست تبادل کلید ارسال شد — منتظر تایید کاربر هدف در بازه زمانی مجاز...",
@@ -108,7 +124,7 @@ export const CONSTANTS = {
     KEY_RECEIVED: "کاربر هدف اشتراک‌گذاری کلید را تایید کرد. فرایند تبادل کلید به اتمام رسید و رمزنگاری فعال است.",
     IDENTITY_READY: "کلیدهای هویت امنیتی آماده شدند.",
     EDIT_KEY_EXCHANGE_CLEARED:
-      "پیام تبادل کلید قابل ویرایش نیست؛ کادر ویرایش پاک شد.",
+      "پیام تبادل کلید قابل ویرایش نیست؛ حالت ویرایش لغو شد.",
     EDIT_TEXT_UNAVAILABLE:
       "متن اصلی این پیام قابل بازیابی نبود؛ کادر ویرایش پاک شد.",
     DRAFT_RESTORED: "پیش‌نویس محلی این چت بازیابی شد.",
@@ -120,13 +136,9 @@ export const CONSTANTS = {
   CIPHERTEXT_REGEX: /(?:PARDAG|BALEENC)[123]:[A-Za-z0-9+/=]+/,
   EXACT_CIPHERTEXT_REGEX: /^(?:PARDAG|BALEENC)[123]:[A-Za-z0-9+/=]+$/,
 
-  // پشتیبانی از پیشوند PARDAG-KEY و BALEENC-KEY
   KEY_EXCHANGE_REGEX:
     /^(?:PARDAG-KEY|BALEENC-KEY):(1|2):([A-Za-z0-9+/=]+):([A-Za-z0-9+/=]+)(?::([0-9a-zA-Z_-]*):(\d+):([A-Za-z0-9+/=]+)(?::([A-Za-z0-9+/=]*)(?::(SYN|ACK|REJECT|ROTATE):([0-9a-zA-Z_-]*):([0-9A-Fa-f]*))?)?)?$/,
 
-  /**
-   * حذف کاراکترهای نامرئی و جهت‌دهی متن که ممکن است توسط پیام‌رسان اضافه شوند.
-   */
   stripFormatting(text) {
     if (!text) return "";
     return String(text).replace(
@@ -148,19 +160,12 @@ export const CONSTANTS = {
     return this.allReservedPrefixes().some((p) => clean.startsWith(p));
   },
 
-  /**
-   * بررسی می‌کند آیا متن (حتی اگر در پیش‌نمایش لیست چت‌ها قبل از آن «شما: » آمده باشد یا بریده شده باشد)
-   * حاوی یکی از پیشوندهای رمزنگاری یا تبادل کلید هست یا خیر.
-   */
   containsReservedPrefix(text) {
     if (!text) return false;
     const clean = this.stripFormatting(text);
     return this.allReservedPrefixes().some((p) => clean.includes(p));
   },
 
-  /**
-   * تشخیص پیشوند بسته تبادل کلید حتی در حالت بریده‌شده (Truncated) در پیش‌نمایش لیست چت‌ها.
-   */
   isKeyExchangePreview(text) {
     if (!text) return false;
     const clean = this.stripFormatting(text).trim();
@@ -171,18 +176,12 @@ export const CONSTANTS = {
     );
   },
 
-  /**
-   * تشخیص پیشوند پیام رمزشده حتی در حالت بریده‌شده (Truncated) در پیش‌نمایش لیست چت‌ها.
-   */
   isCiphertextPreview(text) {
     if (!text) return false;
     const clean = this.stripFormatting(text).trim();
     return /(?:^|[\s:«"'])(?:PARDAG|BALEENC)[123]:[A-Za-z0-9+/=]/.test(clean);
   },
 
-  /**
-   * بررسی می‌کند آیا کل متن یک پیام دقیقاً یک بسته تبادل کلید کامل است.
-   */
   isKeyExchangeMessage(text) {
     if (!text) return false;
     const clean = this.stripFormatting(text).trim();
@@ -195,18 +194,12 @@ export const CONSTANTS = {
     return this.KEY_EXCHANGE_REGEX.test(clean);
   },
 
-  /**
-   * بررسی می‌کند آیا کل متن دقیقاً یک ciphertext رمزنگاری‌شده است.
-   */
   isExactCiphertext(text) {
     if (!text) return false;
     const clean = this.stripFormatting(text).trim();
     return this.EXACT_CIPHERTEXT_REGEX.test(clean);
   },
 
-  /**
-   * استخراج امن ciphertext از یک متن که ممکن است شامل کاراکترهای جهت‌دهی باشد.
-   */
   extractCiphertext(text) {
     if (!text) return null;
     const clean = this.stripFormatting(text).trim();

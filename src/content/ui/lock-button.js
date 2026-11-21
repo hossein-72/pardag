@@ -12,14 +12,23 @@ export class LockButtonUI {
   static _modalTimer = null;
 
   /**
-   * رندر نشانگر وضعیت در گوشه صفحه، دکمه درخواست تبادل کلید، و پنجره پاپ‌آپ تایید اشتراک‌گذاری کلید.
+   * رندر نشانگر کوچک کنج صفحه (در چت‌های خصوصی و گروه، و نه در کانال و ربات)،
+   * چیپ وضعیت در کامپوزر و پنجره پاپ‌آپ تایید تبادل کلید.
    */
   static render(composerEl, currentChatId, chatConfig, pendingPeer, adapter, callbacks = {}) {
-    if (!currentChatId || !document.body) {
+    const chatType = callbacks.chatType || adapter?.getChatType?.() || "private";
+    if (!currentChatId || !document.body || chatType === "channel" || chatType === "bot" || chatType === "none") {
       this.removeAllButtons();
       return;
     }
 
+    const oldStart = document.getElementById(this.START_HANDSHAKE_BUTTON_ID);
+    if (oldStart) oldStart.remove();
+
+    const isGroup = chatType === "group";
+    const enrichedCallbacks = { ...callbacks, isGroup, chatType };
+
+    // بازگردانی نشانگر کوچک کنج صفحه برای پیشنهاد/مدیریت یک‌کلیکی رمزنگاری در چت‌های غیرکانال
     const cornerBadge = this.ensureCornerBadge();
     this.updateCornerBadge(
       cornerBadge,
@@ -27,17 +36,20 @@ export class LockButtonUI {
       chatConfig,
       pendingPeer,
       adapter,
-      callbacks
+      enrichedCallbacks
     );
 
-    // پنجره Pop-up مستقل برای کاربر هدف هنگام دریافت درخواست تبادل کلید
-    this.renderKeyExchangeModal(
-      currentChatId,
-      chatConfig,
-      pendingPeer,
-      adapter,
-      callbacks
-    );
+    if (isGroup) {
+      this.closeKeyExchangeModal();
+    } else {
+      this.renderKeyExchangeModal(
+        currentChatId,
+        chatConfig,
+        pendingPeer,
+        adapter,
+        enrichedCallbacks
+      );
+    }
 
     if (composerEl) {
       const settingsBtn = this.ensureSettingsBtn(composerEl);
@@ -47,26 +59,165 @@ export class LockButtonUI {
         chatConfig,
         pendingPeer,
         adapter,
-        callbacks
+        enrichedCallbacks
       );
 
-      this.renderStartHandshakeBtn(
-        composerEl,
-        currentChatId,
-        chatConfig,
-        pendingPeer,
-        callbacks
-      );
-
-      this.renderConsentPrompt(
-        composerEl,
-        currentChatId,
-        chatConfig,
-        pendingPeer,
-        adapter,
-        callbacks
-      );
+      if (isGroup) {
+        const consentEl = document.getElementById(this.CONSENT_PROMPT_ID);
+        if (consentEl) consentEl.remove();
+      } else {
+        this.renderConsentPrompt(
+          composerEl,
+          currentChatId,
+          chatConfig,
+          pendingPeer,
+          adapter,
+          enrichedCallbacks
+        );
+      }
     }
+  }
+
+  static ensureCornerBadge() {
+    let badge = document.getElementById(this.FLOATING_BUTTON_ID);
+    if (!badge) {
+      badge = document.createElement("button");
+      badge.id = this.FLOATING_BUTTON_ID;
+      badge.type = "button";
+      badge.dataset.baleEncUi = "1";
+      document.body.appendChild(badge);
+    }
+    return badge;
+  }
+
+  static updateCornerBadge(btn, chatId, chatConfig, pendingPeer, adapter, callbacks = {}) {
+    if (!btn) return;
+
+    const isGroup = Boolean(callbacks.isGroup);
+    const mode = this.getMode(chatConfig);
+    const isRsa = mode === "rsa";
+    const hasConfig = Boolean(chatConfig);
+    const enabled = Boolean(chatConfig && chatConfig.enabled !== false);
+    const pending = Boolean(pendingPeer || (chatConfig && chatConfig.pendingCandidate));
+    const hsState = this.getHandshakeState(chatConfig, pendingPeer);
+
+    if (!hasConfig) {
+      if (!isGroup && pendingPeer) {
+        const fp = this.safeHex(pendingPeer.peerFingerprint);
+        btn.className = "bale-enc-lock-btn pending";
+        btn.innerHTML = `<span>🔐 درخواست تبادل کلید (${fp})</span> <small>پاسخ</small>`;
+        btn.title = "کاربر مقابل قصد تبادل کلید دارد. کلیک کنید تا پنجره تایید باز شود.";
+        btn.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.renderKeyExchangeModal(chatId, chatConfig, pendingPeer, adapter, callbacks);
+        };
+      } else if (isGroup) {
+        btn.className = "bale-enc-lock-btn unconfigured";
+        btn.innerHTML = `<span>🔑 رمزنگاری گروه با کلید مشترک</span>`;
+        btn.title = "برای فعال‌سازی رمزنگاری گروه با کلید مشترک کلیک کنید.";
+        btn.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          callbacks.onOpenPopup?.("add-chat");
+        };
+      } else {
+        btn.className = "bale-enc-lock-btn unconfigured";
+        btn.innerHTML = `<span>🔑 رمزنگاری این چت را فعال کنید</span>`;
+        btn.title = "کلیک کنید تا فرایند تبادل کلید با یک کلیک آغاز شود.";
+        btn.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          if (callbacks.onStartHandshake) {
+            callbacks.onStartHandshake();
+          } else {
+            callbacks.onOpenPopup?.("add-chat");
+          }
+        };
+      }
+      return;
+    }
+
+    if (!isRsa) {
+      if (enabled) {
+        btn.className = "bale-enc-lock-btn active";
+        btn.innerHTML = `<span>🔒 رمزنگاری با کلید مشترک فعال است</span>`;
+        btn.title = "کلیک کنید تا موقتاً غیرفعال شود.";
+      } else {
+        btn.className = "bale-enc-lock-btn inactive";
+        btn.innerHTML = `<span>🔓 رمزنگاری غیرفعال است</span>`;
+        btn.title = "کلیک کنید تا فعال شود.";
+      }
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.toggle(btn, chatConfig, chatId, pendingPeer, adapter, callbacks);
+      };
+      return;
+    }
+
+    if (!enabled) {
+      btn.className = "bale-enc-lock-btn inactive";
+      btn.innerHTML = `<span>🔓 رمزنگاری غیرفعال است</span>`;
+      btn.title = "کلیک کنید تا دوباره فعال شود.";
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.toggle(btn, chatConfig, chatId, pendingPeer, adapter, callbacks);
+      };
+      return;
+    }
+
+    if (hsState === CONSTANTS.HANDSHAKE_STATES.EXPIRED) {
+      btn.className = "bale-enc-lock-btn inactive";
+      btn.innerHTML = `<span>⌛ درخواست کلید منقضی شد</span> <small>تلاش مجدد</small>`;
+      btn.title = "کلیک کنید تا درخواست تبادل کلید جدید ارسال شود.";
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        callbacks.onStartHandshake?.();
+      };
+      return;
+    }
+
+    if (
+      hsState === CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL ||
+      hsState === CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED ||
+      chatConfig.keyChanged
+    ) {
+      btn.className = "bale-enc-lock-btn pending";
+      btn.innerHTML = `<span>🔐 درخواست تبادل کلید دریافت شد</span> <small>مشاهده</small>`;
+      btn.title = "کلیک کنید تا پنجره پاپ‌آپ تایید باز شود.";
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        this.renderKeyExchangeModal(chatId, chatConfig, pendingPeer, adapter, callbacks);
+      };
+      return;
+    }
+
+    if (hsState === CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK || !chatConfig.peerPublicKey) {
+      btn.className = "bale-enc-lock-btn waiting";
+      btn.innerHTML = `<span>⏳ منتظر تایید مخاطب...</span> <small>لغو</small>`;
+      btn.title = "کلیک کنید تا درخواست تبادل کلید لغو (باطل) شود و بتوانید پیام ارسال کنید.";
+      btn.onclick = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        callbacks.onCancelHandshake?.();
+      };
+      return;
+    }
+
+    btn.className = chatConfig.verified ? "bale-enc-lock-btn verified" : "bale-enc-lock-btn active";
+    btn.innerHTML = chatConfig.verified
+      ? `<span>🔒 چت رمزنگاری و تأیید شده است</span>`
+      : `<span>🔒 چت رمزنگاری شده است</span>`;
+    btn.title = "برای مدیریت تنظیمات و کد امنیتی کلیک کنید.";
+    btn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      callbacks.onOpenPopup?.("chats-list");
+    };
   }
 
   static formatRemainingTime(remainingMs) {
@@ -76,10 +227,6 @@ export class LockButtonUI {
     return `${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
   }
 
-  /**
-   * رندر پنجره Pop-up مستقل و تضمین‌شده روی صفحه برای کاربر هدف:
-   * «کاربر [نام کاربر] قصد تبادل کلید دارد. آیا می‌خواهید کلید خود را به اشتراک بگذارید یا نه؟»
-   */
   static renderKeyExchangeModal(currentChatId, chatConfig, pendingPeer, adapter, callbacks = {}) {
     const existingBackdrop = document.getElementById(this.MODAL_BACKDROP_ID);
     const mode = this.getMode(chatConfig);
@@ -108,9 +255,9 @@ export class LockButtonUI {
 
     const now = Date.now();
     const rawTs = Number(candidate.peerKeyTimestamp) || now;
-    // اگر ساعت سیستم فرستنده کمی جلوتر از گیرنده باشد، مبنای شمارش معکوس را لحظه دریافت قرار می‌دهیم
     const effectiveStartTs = rawTs > now ? (Number(candidate.receivedAt) || now) : rawTs;
-    const expiresAt = effectiveStartTs + CONSTANTS.KEY_EXCHANGE_TTL_MS;
+    const ttlMs = Number(callbacks.ttlMs) > 0 ? Number(callbacks.ttlMs) : CONSTANTS.KEY_EXCHANGE_TTL_MS;
+    const expiresAt = effectiveStartTs + ttlMs;
     const remainingMs = expiresAt - now;
 
     if (remainingMs <= 0) {
@@ -142,7 +289,6 @@ export class LockButtonUI {
     backdrop.id = this.MODAL_BACKDROP_ID;
     backdrop.dataset.baleEncUi = "1";
     backdrop.dataset.sessionKey = sessionKey;
-    // استایل‌های درون‌خطی تضمینی برای اطمینان از نمایش روی تمام لایه‌های بله
     backdrop.style.cssText =
       "position:fixed !important; inset:0 !important; background:rgba(15,23,42,0.62) !important; " +
       "backdrop-filter:blur(3px) !important; display:flex !important; align-items:center !important; " +
@@ -156,7 +302,7 @@ export class LockButtonUI {
     modal.style.cssText =
       "width:min(440px,100%) !important; background:#ffffff !important; border-radius:16px !important; " +
       "border:1px solid #cbd5e1 !important; box-shadow:0 20px 50px rgba(15,23,42,0.35) !important; " +
-      "padding:20px !important; font-family:system-ui,-apple-system,'Segoe UI',Roboto,sans-serif !important; " +
+      "padding:20px !important; font-family:'Vazirmatn','Vazir',system-ui,-apple-system,'Segoe UI',Roboto,sans-serif !important; " +
       "color:#0f172a !important; text-align:right !important; direction:rtl !important;";
 
     const header = document.createElement("div");
@@ -171,7 +317,7 @@ export class LockButtonUI {
 
     const titleEl = document.createElement("h3");
     titleEl.className = "bale-enc-modal-title";
-    titleEl.textContent = "درخواست تبادل کلید امنیتی (RSA)";
+    titleEl.textContent = "درخواست تبادل کلید امنیتی";
     titleEl.style.cssText = "font-size:15px; font-weight:800; color:#1e3a8a; margin:0;";
 
     header.appendChild(iconSpan);
@@ -196,12 +342,12 @@ export class LockButtonUI {
     userRow.className = "bale-enc-modal-meta-row";
     userRow.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:8px; color:#475569;";
     userRow.innerHTML = `<span>کاربر درخواست‌دهنده:</span> <strong style="color:#0f172a;"></strong>`;
-    userRow.querySelector("strong").textContent = `${requesterName} (ID: ${this.safeId(currentChatId)})`;
+    userRow.querySelector("strong").textContent = requesterName;
 
     const fpRow = document.createElement("div");
     fpRow.className = "bale-enc-modal-meta-row";
     fpRow.style.cssText = "display:flex; align-items:center; justify-content:space-between; gap:8px; color:#475569;";
-    fpRow.innerHTML = `<span>اثرانگشت کلید (Fingerprint):</span> <code style="background:#eff6ff; color:#1d4ed8; padding:2px 6px; border-radius:5px; font-family:monospace; font-weight:700;">${fp || "---"}</code>`;
+    fpRow.innerHTML = `<span>اثرانگشت کلید:</span> <code style="background:#eff6ff; color:#1d4ed8; padding:2px 6px; border-radius:5px; font-family:monospace; font-weight:700;">${fp || "---"}</code>`;
 
     const timerRow = document.createElement("div");
     timerRow.className = "bale-enc-modal-meta-row timer";
@@ -289,61 +435,6 @@ export class LockButtonUI {
     if (existing) existing.remove();
   }
 
-  static renderStartHandshakeBtn(composerEl, currentChatId, chatConfig, pendingPeer, callbacks = {}) {
-    const existing = document.getElementById(this.START_HANDSHAKE_BUTTON_ID);
-    const hsState = this.getHandshakeState(chatConfig, pendingPeer);
-    const mode = this.getMode(chatConfig);
-
-    const isUnconfigured =
-      Boolean(currentChatId && composerEl) &&
-      !chatConfig &&
-      !pendingPeer &&
-      hsState === CONSTANTS.HANDSHAKE_STATES.UNCONFIGURED;
-
-    const isExpired =
-      Boolean(currentChatId && composerEl) &&
-      hsState === CONSTANTS.HANDSHAKE_STATES.EXPIRED;
-
-    const isActiveRsa =
-      Boolean(currentChatId && composerEl && chatConfig) &&
-      mode === "rsa" &&
-      chatConfig.enabled !== false &&
-      hsState === CONSTANTS.HANDSHAKE_STATES.ACTIVE;
-
-    if (!isUnconfigured && !isExpired && !isActiveRsa) {
-      if (existing) existing.remove();
-      return;
-    }
-
-    let btn = existing;
-    if (!btn) {
-      btn = document.createElement("button");
-      btn.id = this.START_HANDSHAKE_BUTTON_ID;
-      btn.type = "button";
-      btn.dataset.baleEncUi = "1";
-      composerEl.insertBefore(btn, composerEl.firstChild);
-    } else if (!composerEl.contains(btn)) {
-      composerEl.insertBefore(btn, composerEl.firstChild);
-    }
-
-    if (isActiveRsa) {
-      btn.innerHTML = `<span>🔄 درخواست تبادل کلید جدید</span>`;
-      btn.title = "ارسال درخواست تبادل کلید جدید (در صورت تغییر کلید یا نیاز به بروزرسانی کلید)";
-    } else if (isExpired) {
-      btn.innerHTML = `<span>🔑 ارسال درخواست تبادل کلید جدید</span>`;
-      btn.title = "درخواست قبلی منقضی شد — کلیک کنید تا درخواست تبادل کلید جدید ارسال شود";
-    } else {
-      btn.innerHTML = `<span>🔑 درخواست تبادل کلید</span>`;
-      btn.title = "ارسال درخواست تبادل کلید RSA به مخاطب";
-    }
-
-    btn.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      callbacks.onStartHandshake?.();
-    };
-  }
-
   static renderConsentPrompt(composerEl, currentChatId, chatConfig, pendingPeer, adapter, callbacks = {}) {
     const existing = document.getElementById(this.CONSENT_PROMPT_ID);
     if (!composerEl || !currentChatId) {
@@ -359,19 +450,12 @@ export class LockButtonUI {
     }
 
     const hsState = this.getHandshakeState(chatConfig, pendingPeer);
-    const candidate = (chatConfig && chatConfig.pendingCandidate) || pendingPeer;
-
-    const isPendingConsent =
-      hsState === CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL ||
-      hsState === CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED ||
-      Boolean(chatConfig && chatConfig.keyChanged);
-
     const isWaitingForPeer =
       Boolean(chatConfig) &&
       hsState === CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK &&
       !chatConfig.peerPublicKey;
 
-    if (!isPendingConsent && !isWaitingForPeer) {
+    if (!isWaitingForPeer) {
       if (existing) existing.remove();
       return;
     }
@@ -387,114 +471,51 @@ export class LockButtonUI {
     }
 
     banner.innerHTML = "";
+    banner.className = "waiting";
 
-    if (isPendingConsent && candidate) {
-      const fp = this.safeHex(candidate.peerFingerprint || chatConfig?.peerFingerprint);
-      const requesterName =
-        (candidate.displayName && candidate.displayName.trim()) ||
-        (chatConfig && chatConfig.displayName && chatConfig.displayName.trim()) ||
-        adapter?.getActiveChatDisplayName?.() ||
-        currentChatId;
+    const textWrap = document.createElement("div");
+    textWrap.className = "bale-enc-consent-text";
 
-      banner.className = "";
+    const titleEl = document.createElement("div");
+    titleEl.className = "bale-enc-consent-title";
+    titleEl.textContent = "⏳ درخواست تبادل کلید ارسال شد؛ منتظر تایید کاربر هدف...";
 
-      const textWrap = document.createElement("div");
-      textWrap.className = "bale-enc-consent-text";
+    const ttlMins = Math.max(1, Math.round((Number(callbacks.ttlMs) || CONSTANTS.KEY_EXCHANGE_TTL_MS) / 60000));
+    const subEl = document.createElement("div");
+    subEl.className = "bale-enc-consent-subtitle";
+    subEl.textContent = `در صورت عدم پاسخ تا ${ttlMins} دقیقه، درخواست پایان می‌یابد. برای ارسال پیام عادی می‌توانید درخواست را لغو کنید.`;
 
-      const titleEl = document.createElement("div");
-      titleEl.className = "bale-enc-consent-title";
-      titleEl.textContent = `🔐 کاربر «${requesterName}» قصد تبادل کلید دارد (اثرانگشت: ${fp})`;
+    textWrap.appendChild(titleEl);
+    textWrap.appendChild(subEl);
 
-      const subEl = document.createElement("div");
-      subEl.className = "bale-enc-consent-subtitle";
-      subEl.textContent =
-        "آیا می‌خواهید کلید خود را به اشتراک بگذارید؟";
+    const actionsWrap = document.createElement("div");
+    actionsWrap.className = "bale-enc-consent-actions";
 
-      textWrap.appendChild(titleEl);
-      textWrap.appendChild(subEl);
+    const retryBtn = document.createElement("button");
+    retryBtn.type = "button";
+    retryBtn.className = "bale-enc-consent-btn secondary";
+    retryBtn.textContent = "🔄 ارسال مجدد";
+    retryBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      callbacks.onRetryHandshake?.();
+    };
 
-      const actionsWrap = document.createElement("div");
-      actionsWrap.className = "bale-enc-consent-actions";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "bale-enc-consent-btn reject";
+    cancelBtn.textContent = "❌ لغو تبادل کلید";
+    cancelBtn.onclick = (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      callbacks.onCancelHandshake?.();
+    };
 
-      const acceptBtn = document.createElement("button");
-      acceptBtn.type = "button";
-      acceptBtn.className = "bale-enc-consent-btn accept";
-      acceptBtn.textContent = "✅ بله، اشتراک‌گذاری";
-      acceptBtn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        if (callbacks.onApprovePeerKey) {
-          callbacks.onApprovePeerKey();
-        } else {
-          callbacks.onEnableRsa?.();
-        }
-      };
+    actionsWrap.appendChild(retryBtn);
+    actionsWrap.appendChild(cancelBtn);
 
-      const rejectBtn = document.createElement("button");
-      rejectBtn.type = "button";
-      rejectBtn.className = "bale-enc-consent-btn reject";
-      rejectBtn.textContent = "❌ خیر، رد درخواست";
-      rejectBtn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        callbacks.onRejectPeerKey?.();
-      };
-
-      actionsWrap.appendChild(acceptBtn);
-      actionsWrap.appendChild(rejectBtn);
-
-      banner.appendChild(textWrap);
-      banner.appendChild(actionsWrap);
-      return;
-    }
-
-    if (isWaitingForPeer) {
-      banner.className = "waiting";
-
-      const textWrap = document.createElement("div");
-      textWrap.className = "bale-enc-consent-text";
-
-      const titleEl = document.createElement("div");
-      titleEl.className = "bale-enc-consent-title";
-      titleEl.textContent = "⏳ درخواست تبادل کلید ارسال شد؛ منتظر تایید کاربر هدف...";
-
-      const subEl = document.createElement("div");
-      subEl.className = "bale-enc-consent-subtitle";
-      subEl.textContent =
-        "در صورت عدم پاسخ کاربر هدف در بازه زمانی مجاز (۱۰ دقیقه)، این درخواست به‌طور خودکار پایان می‌یابد.";
-
-      textWrap.appendChild(titleEl);
-      textWrap.appendChild(subEl);
-
-      const actionsWrap = document.createElement("div");
-      actionsWrap.className = "bale-enc-consent-actions";
-
-      const retryBtn = document.createElement("button");
-      retryBtn.type = "button";
-      retryBtn.className = "bale-enc-consent-btn secondary";
-      retryBtn.textContent = "🔄 ارسال مجدد درخواست";
-      retryBtn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        callbacks.onRetryHandshake?.();
-      };
-
-      const cancelBtn = document.createElement("button");
-      cancelBtn.type = "button";
-      cancelBtn.className = "bale-enc-consent-btn reject";
-      cancelBtn.textContent = "❌ پایان درخواست";
-      cancelBtn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        callbacks.onCancelHandshake?.();
-      };
-
-      actionsWrap.appendChild(retryBtn);
-      actionsWrap.appendChild(cancelBtn);
-
-      banner.appendChild(textWrap);
-      banner.appendChild(actionsWrap);
-    }
+    banner.appendChild(textWrap);
+    banner.appendChild(actionsWrap);
   }
 
   static renderComposerLock(composerEl, lockInfo = null) {
@@ -526,18 +547,6 @@ export class LockButtonUI {
     pillSpan.textContent = `مرحله ${step} از ${total}`;
     overlay.appendChild(textSpan);
     overlay.appendChild(pillSpan);
-  }
-
-  static ensureCornerBadge() {
-    let badge = document.getElementById(this.FLOATING_BUTTON_ID);
-    if (!badge) {
-      badge = document.createElement("button");
-      badge.id = this.FLOATING_BUTTON_ID;
-      badge.type = "button";
-      badge.dataset.baleEncUi = "1";
-      document.body.appendChild(badge);
-    }
-    return badge;
   }
 
   static ensureSettingsBtn(composerEl) {
@@ -594,167 +603,10 @@ export class LockButtonUI {
       .toUpperCase();
   }
 
-  static updateCornerBadge(btn, chatId, chatConfig, pendingPeer, adapter, callbacks = {}) {
-    if (!btn) return;
-
-    const mode = this.getMode(chatConfig);
-    const isRsa = mode === "rsa";
-    const hasConfig = Boolean(chatConfig);
-    const enabled = Boolean(chatConfig && chatConfig.enabled !== false);
-    const pending = Boolean(pendingPeer || (chatConfig && chatConfig.pendingCandidate));
-    const safeChatId = this.safeId(chatId);
-    const hsState = this.getHandshakeState(chatConfig, pendingPeer);
-
-    if (!hasConfig) {
-      if (pendingPeer) {
-        const fp = this.safeHex(pendingPeer.peerFingerprint);
-        btn.className = "bale-enc-lock-btn pending";
-        btn.innerHTML = `<span>🔐 درخواست تبادل کلید (${fp})</span> <small>مشاهده پاپ‌آپ</small>`;
-        btn.title =
-          "مخاطب درخواست تبادل کلید داده است. برای تایید یا رد اشتراک‌گذاری کلید کلیک کنید.";
-        btn.onclick = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          this.renderKeyExchangeModal(chatId, chatConfig, pendingPeer, adapter, callbacks);
-        };
-      } else {
-        btn.className = "bale-enc-lock-btn unconfigured";
-        btn.innerHTML = `<span>🔑 درخواست تبادل کلید</span> <small>(ID: ${safeChatId})</small>`;
-        btn.title = `شناسه این چت: ${safeChatId} — کلیک کنید تا درخواست تبادل کلید ارسال شود.`;
-        btn.onclick = (e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          if (callbacks.onStartHandshake) {
-            callbacks.onStartHandshake();
-          } else {
-            callbacks.onOpenPopup?.("add-chat");
-          }
-        };
-      }
-      return;
-    }
-
-    if (!isRsa && pending) {
-      btn.className = "bale-enc-lock-btn pending";
-      btn.innerHTML = `<span>🔐 درخواست تبادل کلید RSA از مخاطب</span> <small>بررسی</small>`;
-      btn.title =
-        "مخاطب درخواست تبادل کلید RSA فرستاده است. کلیک کنید.";
-      btn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.renderKeyExchangeModal(chatId, chatConfig, pendingPeer, adapter, callbacks);
-      };
-      return;
-    }
-
-    if (!isRsa) {
-      if (enabled) {
-        btn.className = "bale-enc-lock-btn active";
-        btn.innerHTML = `<span>🔒 رمزنگاری با پسورد فعال است</span> <small>(${this.safeHex(
-          chatConfig.fingerprint
-        )})</small>`;
-        btn.title = "رمزنگاری با پسورد مشترک فعال است. کلیک کنید تا موقتاً غیرفعال شود.";
-      } else {
-        btn.className = "bale-enc-lock-btn inactive";
-        btn.innerHTML = `<span>🔓 رمزنگاری در این چت غیرفعال است</span>`;
-        btn.title = "رمزنگاری موقتاً خاموش است. کلیک کنید تا فعال شود.";
-      }
-      btn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.toggle(btn, chatConfig, chatId, pendingPeer, adapter, callbacks);
-      };
-      return;
-    }
-
-    if (!enabled) {
-      btn.className = "bale-enc-lock-btn inactive";
-      btn.innerHTML = `<span>🔓 رمزنگاری RSA غیرفعال است</span>`;
-      btn.title = "برای فعال‌سازی مجدد رمزنگاری کلیک کنید.";
-      btn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.toggle(btn, chatConfig, chatId, pendingPeer, adapter, callbacks);
-      };
-      return;
-    }
-
-    if (hsState === CONSTANTS.HANDSHAKE_STATES.EXPIRED) {
-      btn.className = "bale-enc-lock-btn inactive";
-      btn.innerHTML = `<span>⌛ درخواست تبادل کلید منقضی شد</span> <small>درخواست مجدد</small>`;
-      btn.title = "مهلت زمانی درخواست تبادل کلید به پایان رسید. برای ارسال درخواست جدید کلیک کنید.";
-      btn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        callbacks.onStartHandshake?.();
-      };
-      return;
-    }
-
-    if (
-      hsState === CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED ||
-      hsState === CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL ||
-      chatConfig.keyChanged
-    ) {
-      const candidate = chatConfig.pendingCandidate || pendingPeer;
-      const fp = this.safeHex(candidate?.peerFingerprint || chatConfig.peerFingerprint);
-      btn.className = "bale-enc-lock-btn pending";
-      btn.innerHTML = `<span>🔐 درخواست تبادل کلید (${fp})</span> <small>مشاهده پاپ‌آپ</small>`;
-      btn.title =
-        "کاربر مقابل درخواست تبادل کلید فرستاده است. برای باز کردن پنجره پاپ‌آپ کلیک کنید.";
-      btn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        this.renderKeyExchangeModal(chatId, chatConfig, pendingPeer, adapter, callbacks);
-      };
-      return;
-    }
-
-    if (
-      hsState === CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK ||
-      !chatConfig.peerPublicKey
-    ) {
-      btn.className = "bale-enc-lock-btn waiting";
-      btn.innerHTML = `<span>⏳ منتظر تایید کاربر هدف...</span> <small>ارسال مجدد</small>`;
-      btn.title =
-        "درخواست تبادل کلید ارسال شده است. منتظریم کاربر هدف در پنجره پاپ‌آپ آن را تایید کند.";
-      btn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        callbacks.onRetryHandshake?.();
-      };
-      return;
-    }
-
-    if (chatConfig.verified) {
-      btn.className = "bale-enc-lock-btn verified";
-      btn.innerHTML = `<span>🔒 تبادل کلید کامل شد (فعال)</span> <small>✅ تأیید شده</small>`;
-      btn.title =
-        "تبادل کلید کامل شده و کد امنیتی تأیید شده است. برای مدیریت کلیک کنید.";
-      btn.onclick = (e) => {
-        e.preventDefault();
-        e.stopPropagation();
-        callbacks.onOpenPopup?.("chats-list");
-      };
-      return;
-    }
-
-    btn.className = "bale-enc-lock-btn active";
-    btn.innerHTML = `<span>🔒 تبادل کلید به اتمام رسید (فعال)</span> <small>(${this.safeHex(
-      chatConfig.peerFingerprint || chatConfig.fingerprint
-    )})</small>`;
-    btn.title =
-      "تبادل کلید دوطرفه برقرار است. برای مشاهده تنظیمات کلیک کنید.";
-    btn.onclick = (e) => {
-      e.preventDefault();
-      e.stopPropagation();
-      callbacks.onOpenPopup?.("chats-list");
-    };
-  }
-
   static updateSettingsBtn(btn, chatId, chatConfig, pendingPeer, adapter, callbacks = {}) {
     if (!btn) return;
 
+    const isGroup = Boolean(callbacks.isGroup);
     const mode = this.getMode(chatConfig);
     const isRsa = mode === "rsa";
     const enabled = Boolean(chatConfig && chatConfig.enabled !== false);
@@ -762,19 +614,30 @@ export class LockButtonUI {
     const hsState = this.getHandshakeState(chatConfig, pendingPeer);
 
     let className = "unconfigured";
-    let label = "⚙️ تنظیمات رمزنگاری";
+    let label = isGroup ? "🔑 کلید مشترک گروه" : "⚙️ تنظیمات رمزنگاری";
+    let title = isGroup
+      ? "تنظیم کلید مشترک برای رمزنگاری پیام‌های این گروه"
+      : "باز کردن تنظیمات رمزنگاری چت";
     let popupTab = "add-chat";
 
     if (!chatConfig) {
-      className = pendingPeer ? "pending" : "unconfigured";
-      label = pendingPeer ? "🔐 بررسی درخواست کلید" : "⚙️ تنظیمات رمزنگاری";
+      if (!isGroup && pendingPeer) {
+        const fp = this.safeHex(pendingPeer.peerFingerprint);
+        className = "pending";
+        label = `🔐 درخواست کلید (${fp})`;
+        title = "کلیک کنید تا پنجره تایید تبادل کلید باز شود";
+      }
     } else if (!isRsa) {
-      className = pending ? "pending" : enabled ? "active" : "inactive";
-      label = pending
-        ? "🔐 درخواست کلید RSA"
-        : enabled
-        ? "🔒 تنظیم رمزنگاری"
-        : "🔓 تنظیم رمزنگاری";
+      className = !isGroup && pending ? "pending" : enabled ? "active" : "inactive";
+      label =
+        !isGroup && pending
+          ? "🔐 درخواست کلید"
+          : enabled
+          ? "🔒 رمزنگاری فعال"
+          : "🔓 رمزنگاری خاموش";
+      title = enabled
+        ? "رمزنگاری با کلید مشترک فعال است"
+        : "رمزنگاری موقتاً خاموش است";
     } else {
       popupTab = "chats-list";
       if (!enabled) {
@@ -782,7 +645,7 @@ export class LockButtonUI {
         label = "🔓 رمزنگاری غیرفعال";
       } else if (hsState === CONSTANTS.HANDSHAKE_STATES.EXPIRED) {
         className = "inactive";
-        label = "⌛ درخواست منقضی‌شده";
+        label = "⌛ منقضی شد";
       } else if (
         hsState === CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED ||
         hsState === CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL ||
@@ -798,31 +661,37 @@ export class LockButtonUI {
         label = "⏳ منتظر تایید مقصد";
       } else if (chatConfig.verified) {
         className = "active";
-        label = "🔐 نشست امن (تأیید‌شده)";
+        label = "🔒 امن (تأیید‌شده ✅)";
       } else {
         className = "active";
-        label = "🔐 نشست امن فعال";
+        label = "🔒 رمزنگاری فعال";
       }
     }
 
     btn.className = className;
+    btn.title = title;
     btn.innerHTML = `<span>${label}</span>`;
 
     btn.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
+
+      if (!chatConfig && !isGroup && pendingPeer) {
+        this.renderKeyExchangeModal(chatId, chatConfig, pendingPeer, adapter, callbacks);
+        return;
+      }
+
       if (
-        (!chatConfig && pendingPeer) ||
-        (!isRsa && pending) ||
-        (isRsa &&
-          (hsState === CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL ||
-            hsState === CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED ||
-            chatConfig?.keyChanged))
+        isRsa &&
+        (hsState === CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL ||
+          hsState === CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED ||
+          chatConfig?.keyChanged)
       ) {
         this.renderKeyExchangeModal(chatId, chatConfig, pendingPeer, adapter, callbacks);
-      } else {
-        callbacks.onOpenPopup?.(popupTab);
+        return;
       }
+
+      callbacks.onOpenPopup?.(popupTab);
     };
   }
 

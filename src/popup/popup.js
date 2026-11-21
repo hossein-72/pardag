@@ -4,23 +4,117 @@ import { CryptoEngine } from '../content/crypto/crypto.js';
 import { CONSTANTS } from '../shared/constants.js';
 
 document.addEventListener("DOMContentLoaded", async () => {
+
+  // ---------------------------------------------------------------------------
+  // اعلان و دیالوگ تایید داخلی (جایگزین alert و confirm بومی)
+  // ---------------------------------------------------------------------------
+  function showPopupToast(message, type = "info", duration = 4000) {
+    const container = document.getElementById("popup-toast-container");
+    if (!container || !message) return;
+    const toast = document.createElement("div");
+    toast.className = `popup-toast ${type}`;
+    toast.textContent = message;
+    container.appendChild(toast);
+    setTimeout(() => {
+      toast.remove();
+    }, duration);
+  }
+
+  function showPopupConfirm(message) {
+    return new Promise((resolve) => {
+      const backdrop = document.getElementById("popup-confirm-backdrop");
+      const msgEl = document.getElementById("popup-confirm-message");
+      const okBtn = document.getElementById("popup-confirm-ok");
+      const cancelBtn = document.getElementById("popup-confirm-cancel");
+      if (!backdrop || !msgEl || !okBtn || !cancelBtn) {
+        resolve(window.confirm(message));
+        return;
+      }
+      msgEl.textContent = message;
+      backdrop.style.display = "flex";
+
+      const cleanup = (result) => {
+        backdrop.style.display = "none";
+        okBtn.onclick = null;
+        cancelBtn.onclick = null;
+        resolve(result);
+      };
+      okBtn.onclick = () => cleanup(true);
+      cancelBtn.onclick = () => cleanup(false);
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // ۱. مدیریت تب‌ها
   // ---------------------------------------------------------------------------
-  const tabBtns = document.querySelectorAll(".tab-btn");
+  const tabBtns = Array.from(document.querySelectorAll(".tab-btn"));
   const tabContents = document.querySelectorAll(".tab-content");
+  const tabIndicator = document.querySelector(".tab-indicator");
+  let tabShrinkTimer = null;
 
-  function switchTab(targetTabId) {
+  function positionTabIndicator(activeBtn, animate = false) {
+    if (!tabIndicator || !activeBtn) return;
+    const idx = tabBtns.indexOf(activeBtn);
+    if (idx < 0) return;
+
+    const indicatorWidth = tabIndicator.offsetWidth || activeBtn.offsetWidth;
+    const targetX = -idx * (indicatorWidth + 2);
+    const prevIdx = tabIndicator.dataset.index;
+
+    if (tabShrinkTimer) {
+      clearTimeout(tabShrinkTimer);
+      tabShrinkTimer = null;
+    }
+
+    if (!animate || prevIdx === String(idx)) {
+      tabIndicator.classList.add("no-transition");
+      tabIndicator.classList.remove("shrinking");
+      tabIndicator.dataset.index = String(idx);
+      tabIndicator.style.transform = `translateX(${targetX}px)`;
+      void tabIndicator.offsetWidth;
+      tabIndicator.classList.remove("no-transition");
+      return;
+    }
+
+    void tabIndicator.offsetWidth;
+    tabIndicator.classList.add("shrinking");
+    tabIndicator.dataset.index = String(idx);
+    tabIndicator.style.transform = `translateX(${targetX}px)`;
+
+    tabShrinkTimer = setTimeout(() => {
+      tabIndicator.classList.remove("shrinking");
+      tabShrinkTimer = null;
+    }, 240);
+  }
+
+  function switchTab(targetTabId, animate = true) {
+    let targetBtn = null;
     tabBtns.forEach((b) => {
-      b.classList.toggle("active", b.dataset.tab === targetTabId);
+      const isActive = b.dataset.tab === targetTabId;
+      b.classList.toggle("active", isActive);
+      if (isActive) targetBtn = b;
     });
     tabContents.forEach((c) => {
       c.classList.toggle("active", c.id === targetTabId);
     });
+    if (targetBtn) {
+      positionTabIndicator(targetBtn, animate);
+    }
   }
 
   tabBtns.forEach((btn) => {
-    btn.addEventListener("click", () => switchTab(btn.dataset.tab));
+    btn.addEventListener("click", () => switchTab(btn.dataset.tab, true));
+  });
+
+  window.addEventListener("resize", () => {
+    if (tabShrinkTimer) return;
+    const activeBtn = document.querySelector(".tab-btn.active");
+    if (activeBtn) positionTabIndicator(activeBtn, false);
+  });
+
+  requestAnimationFrame(() => {
+    const activeBtn = document.querySelector(".tab-btn.active");
+    if (activeBtn) positionTabIndicator(activeBtn, false);
   });
 
   // ---------------------------------------------------------------------------
@@ -62,6 +156,19 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   modeRadios.forEach((radio) => {
     radio.addEventListener("change", updateModeUI);
+  });
+
+  const rsaOptionLabel = document.querySelector('input[name="enc-mode"][value="rsa"]')?.closest(".mode-option");
+  rsaOptionLabel?.addEventListener("click", (e) => {
+    const rsaRadio = rsaOptionLabel.querySelector('input[name="enc-mode"][value="rsa"]');
+    if (rsaRadio && rsaRadio.disabled) {
+      e.preventDefault();
+      showPopupToast(
+        "در چت‌های گروهی امکان رمزنگاری با RSA وجود ندارد؛ لطفاً از پسورد مشترک استفاده کنید.",
+        "warning",
+        4500
+      );
+    }
   });
 
   // ---------------------------------------------------------------------------
@@ -166,25 +273,45 @@ document.addEventListener("DOMContentLoaded", async () => {
       "pendingOpenTab"
     ]);
 
-    if (!targetUid || !targetDisplayName) {
-      const liveInfo = await detectActiveTabInfo();
-      if (!targetUid && liveInfo.uid) targetUid = liveInfo.uid;
-      if (!targetDisplayName && liveInfo.displayName) {
-        targetDisplayName = liveInfo.displayName;
-      }
+    const liveInfo = await detectActiveTabInfo();
+    if (!targetUid && liveInfo.uid) targetUid = liveInfo.uid;
+    if (!targetDisplayName && liveInfo.displayName) {
+      targetDisplayName = liveInfo.displayName;
+    }
+    const detectedChatType = liveInfo.chatType || "private";
+    const rsaRadio = document.querySelector('input[name="enc-mode"][value="rsa"]');
+    if (detectedChatType === "group" && rsaRadio) {
+      rsaRadio.disabled = true;
+      setSelectedMode("password");
+    } else if (rsaRadio) {
+      rsaRadio.disabled = false;
+    }
+
+    if (detectedChatType === "bot" || detectedChatType === "channel") {
+      showPopupToast(
+        "در ربات‌ها و کانال‌ها امکان رمزنگاری پیام وجود ندارد.",
+        "warning",
+        5000
+      );
     }
 
     if (pendingBanner) pendingBanner.style.display = "none";
 
     if (!targetUid) {
       setSelectedMode("rsa");
+      if (targetTab === "keys") {
+        switchTab("tab-keys", false);
+      } else if (targetTab === "chats-list") {
+        switchTab("tab-chats-list", false);
+      }
       return;
     }
 
+    const ttlMs = await StorageManager.getKeyExchangeTtlMs();
     let pendingPeer = await StorageManager.getPendingPeer("bale", targetUid);
     if (
       pendingPeer &&
-      CryptoEngine.isKeyExchangeExpired({ timestamp: pendingPeer.peerKeyTimestamp })
+      CryptoEngine.isKeyExchangeExpired({ timestamp: pendingPeer.peerKeyTimestamp }, ttlMs)
     ) {
       await StorageManager.removePendingPeer("bale", targetUid);
       pendingPeer = null;
@@ -194,8 +321,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     const existingChat = chats[`bale_${targetUid}`];
 
     if (existingChat) {
-      const mode =
+      const rawMode =
         existingChat.mode || (existingChat.password ? "password" : "rsa");
+      const mode = detectedChatType === "group" ? "password" : rawMode;
 
       setSelectedMode(mode);
       document.getElementById("messenger").value =
@@ -249,20 +377,35 @@ document.addEventListener("DOMContentLoaded", async () => {
           `کاربر «${pendingPeer.displayName || targetUid}» قصد تبادل کلید با شما را دارد. آیا مایل به اشتراک‌گذاری کلید هستید؟`;
       }
 
-      submitBtn.focus();
     } else {
-      setSelectedMode("rsa");
+      setSelectedMode(detectedChatType === "group" ? "password" : "rsa");
+      if (detectedChatType === "group") {
+        const banner = document.getElementById("detected-uid-banner");
+        if (banner) {
+          banner.style.display = "flex";
+          banner.querySelector("span").textContent = "این گفتگو یک گروه است؛ در گروه‌ها فقط رمزنگاری با کلید مشترک پشتیبانی می‌شود.";
+          document.getElementById("btn-use-detected").style.display = "none";
+        }
+      } else if (detectedChatType === "channel" || detectedChatType === "bot") {
+        const banner = document.getElementById("detected-uid-banner");
+        if (banner) {
+          banner.style.display = "flex";
+          banner.querySelector("span").textContent = "رمزنگاری در کانال‌ها و ربات‌ها پشتیبانی نمی‌شود.";
+          document.getElementById("btn-use-detected").style.display = "none";
+        }
+      }
       document.getElementById("uid").value = targetUid;
       if (targetDisplayName) {
         document.getElementById("displayName").value = targetDisplayName;
       }
-      submitBtn.focus();
     }
 
     if (targetTab === "chats-list") {
-      switchTab("tab-chats-list");
+      switchTab("tab-chats-list", false);
+    } else if (targetTab === "keys") {
+      switchTab("tab-keys", false);
     } else {
-      switchTab("tab-add-chat");
+      switchTab("tab-add-chat", false);
     }
   }
 
@@ -282,10 +425,11 @@ document.addEventListener("DOMContentLoaded", async () => {
         setSelectedMode(info.mode);
       }
 
+      const ttlMs = await StorageManager.getKeyExchangeTtlMs();
       const pending = await StorageManager.getPendingPeer("bale", info.uid);
       if (
         pending &&
-        !CryptoEngine.isKeyExchangeExpired({ timestamp: pending.peerKeyTimestamp }) &&
+        !CryptoEngine.isKeyExchangeExpired({ timestamp: pending.peerKeyTimestamp }, ttlMs) &&
         pendingBanner
       ) {
         pendingBanner.style.display = "flex";
@@ -293,30 +437,44 @@ document.addEventListener("DOMContentLoaded", async () => {
           `کاربر «${pending.displayName || info.uid}» قصد تبادل کلید دارد.`;
       }
 
-      alert(
+      showPopupToast(
         `اطلاعات چت دریافت شد.\nشناسه: ${info.uid}${
           info.displayName ? `\nنام: ${info.displayName}` : ""
         }`
-      );
+      , "success");
     } else {
-      alert(
+      showPopupToast(
         "شناسه چت در تب فعال شناسایی نشد. مطمئن شوید در صفحه گفتگوی بله هستید."
-      );
+      , "warning");
     }
   });
 
   // ---------------------------------------------------------------------------
-  // ۶. نمایش / مخفی‌سازی پسورد
+  // ۶. تولید رمز تصادفی قوی و نمایش/مخفی‌سازی پسورد در تب اول
   // ---------------------------------------------------------------------------
   const togglePwdBtn = document.getElementById("btn-toggle-pwd");
+  const genPwdInlineBtn = document.getElementById("btn-gen-pwd-inline");
 
-  togglePwdBtn.addEventListener("click", () => {
+  togglePwdBtn?.addEventListener("click", () => {
     if (passwordInput.type === "password") {
       passwordInput.type = "text";
       togglePwdBtn.textContent = "🙈";
     } else {
       passwordInput.type = "password";
       togglePwdBtn.textContent = "👁️";
+    }
+  });
+
+  genPwdInlineBtn?.addEventListener("click", async () => {
+    const newKey = CryptoEngine.generateRandomKeyBase64();
+    passwordInput.value = newKey;
+    passwordInput.type = "text";
+    if (togglePwdBtn) togglePwdBtn.textContent = "🙈";
+    try {
+      await navigator.clipboard.writeText(newKey);
+      showPopupToast("رمز تصادفی قوی ساخته شد و در کلیپ‌بورد کپی گردید.\nآن را از یک کانال امن برای مخاطب بفرستید.", "success");
+    } catch {
+      showPopupToast("رمز تصادفی قوی در کادر قرار داده شد.", "info");
     }
   });
 
@@ -345,22 +503,45 @@ document.addEventListener("DOMContentLoaded", async () => {
     explicitPendingApproval = false;
 
     if (!uid) {
-      alert("لطفاً شناسه چت (UID) را وارد کنید.");
+      showPopupToast("لطفاً شناسه چت (UID) را وارد کنید.", "warning");
       return;
     }
 
     if (!displayName) {
-      alert("لطفاً نام مخاطب یا عنوان چت را وارد کنید.");
+      showPopupToast("لطفاً نام مخاطب یا عنوان چت را وارد کنید.", "warning");
+      return;
+    }
+
+    const liveTabInfo = await detectActiveTabInfo();
+    if (
+      liveTabInfo &&
+      liveTabInfo.uid &&
+      String(liveTabInfo.uid) === String(uid) &&
+      (liveTabInfo.chatType === "bot" || liveTabInfo.chatType === "channel")
+    ) {
+      showPopupToast(
+        "در ربات‌ها و کانال‌ها امکان رمزنگاری وجود ندارد؛ رمزنگاری فقط برای چت‌های شخصی و گروه‌ها فعال است.",
+        "error",
+        5000
+      );
+      return;
+    }
+
+    const rsaRadioBtn = document.querySelector('input[name="enc-mode"][value="rsa"]');
+    if (mode === "rsa" && (rsaRadioBtn?.disabled || (liveTabInfo?.uid === uid && liveTabInfo?.chatType === "group"))) {
+      showPopupToast("در چت‌های گروهی امکان تبادل کلید RSA وجود ندارد؛ لطفاً از پسورد مشترک استفاده کنید.", "warning");
+      setSelectedMode("password");
       return;
     }
 
     if (mode === "password" && password.length < 8) {
-      alert("طول کلید/پسورد باید حداقل ۸ کاراکتر باشد.");
+      showPopupToast("طول کلید/پسورد باید حداقل ۸ کاراکتر باشد.", "info");
       return;
     }
 
     const chats = await StorageManager.getEncryptedChats();
     const existing = chats[`${messenger}_${uid}`] || null;
+    const ttlMs = await StorageManager.getKeyExchangeTtlMs();
 
     let fingerprint = "";
     let extra = { mode };
@@ -376,7 +557,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       if (
         pending &&
-        CryptoEngine.isKeyExchangeExpired({ timestamp: pending.peerKeyTimestamp })
+        CryptoEngine.isKeyExchangeExpired({ timestamp: pending.peerKeyTimestamp }, ttlMs)
       ) {
         await StorageManager.removePendingPeer(messenger, uid);
         pending = null;
@@ -385,7 +566,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       if (pending && pending.peerPublicKey && pending.peerSigningPublicKey) {
         const userConfirmed =
           approvedViaBanner ||
-          confirm(
+          await showPopupConfirm(
             `کاربر «${pending.displayName || displayName}» (اثرانگشت: ${pending.peerFingerprint}) قصد تبادل کلید دارد.\n\n` +
               "آیا می‌خواهید کلید خود را به اشتراک بگذارید تا فرایند تبادل کلید به اتمام برسد؟"
           );
@@ -457,35 +638,55 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     if (mode === "rsa") {
       const tab = await findBaleTabForAction();
-      if (shouldTriggerAckInTab) {
-        if (tab) {
-          try {
-            await chrome.tabs.sendMessage(tab.id, {
-              action: "approve_peer_key",
-              uid
-            });
-          } catch {}
+      let handshakeRes = null;
+      if (tab) {
+        try {
+          handshakeRes = await chrome.tabs.sendMessage(tab.id, {
+            action: shouldTriggerAckInTab ? "approve_peer_key" : "start_handshake",
+            uid
+          });
+        } catch {}
+      }
+
+      if (!handshakeRes || !handshakeRes.ok) {
+        // بازگردانی تغییر ذخیره‌شده تا چت نامعتبر (مثلاً گروه یا چت غیرفعال) در لیست باقی نماند
+        if (existing) {
+          await StorageManager.saveChatConfig(
+            messenger,
+            uid,
+            existing.displayName,
+            existing.password,
+            existing.fingerprint,
+            existing.enabled !== false,
+            existing
+          );
+        } else {
+          await StorageManager.removeChatConfig(messenger, uid);
         }
-        alert(
+        await renderChatsList();
+        showPopupToast(
+          "تبادل کلید RSA انجام نشد. تبادل کلید فقط در چت‌های خصوصی ۱:۱ فعال در بله ممکن است.",
+          "warning",
+          5500
+        );
+        return;
+      }
+
+      if (shouldTriggerAckInTab) {
+        showPopupToast(
           `اشتراک‌گذاری کلید با «${displayName}» تایید شد.\n` +
-            "کلید شما ارسال و فرایند تبادل کلید به اتمام می‌رسد."
+            "کلید شما ارسال و فرایند تبادل کلید به اتمام می‌رسد.",
+          "success"
         );
       } else if (shouldTriggerSynInTab) {
-        if (tab) {
-          try {
-            await chrome.tabs.sendMessage(tab.id, {
-              action: "start_handshake",
-              uid
-            });
-          } catch {}
-        }
-        alert(
+        showPopupToast(
           `درخواست تبادل کلید برای «${displayName}» ارسال شد.\n` +
-            "کاربر هدف یک پنجره پاپ‌آپ دریافت می‌کند و در صورت تایید او، فرایند به اتمام می‌رسد."
+            "کاربر هدف یک پنجره پاپ‌آپ دریافت می‌کند و در صورت تایید او، فرایند به اتمام می‌رسد.",
+          "success"
         );
       }
     } else {
-      alert(`پسورد جدید چت «${displayName}» ذخیره شد (پسوردهای قبلی برای رمزگشایی پیام‌های قدیمی حفظ شدند).`);
+      showPopupToast(`پسورد جدید چت «${displayName}» ذخیره شد (پسوردهای قبلی برای رمزگشایی پیام‌های قدیمی حفظ شدند).`, "success");
     }
 
     resetForm();
@@ -521,7 +722,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   async function retryKeyExchange(chat) {
     const tab = await findBaleTabForAction();
     if (!tab) {
-      alert("لطفاً ابتدا چت را در بله باز کنید.");
+      showPopupToast("لطفاً ابتدا چت را در بله باز کنید.", "warning");
       return;
     }
 
@@ -532,24 +733,24 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
 
       if (res && res.ok) {
-        alert("درخواست تبادل کلید جدید در چت ارسال شد.");
+        showPopupToast("درخواست تبادل کلید جدید در چت ارسال شد.", "success");
         await renderChatsList(searchInput.value.trim().toLowerCase());
       } else {
-        alert(
+        showPopupToast(
           "چت فعال نیست. لطفاً این گفتگو را در بله باز کنید و دوباره تلاش کنید."
-        );
+        , "warning");
       }
     } catch {
-      alert(
+      showPopupToast(
         "ارتباط با صفحه بله برقرار نشد. لطفاً صفحه را رفرش کنید و دوباره تلاش کنید."
-      );
+      , "warning");
     }
   }
 
   async function approvePeerKeyFromPopup(chat) {
     const tab = await findBaleTabForAction();
     if (!tab) {
-      alert("لطفاً ابتدا چت را در بله باز کنید تا کلید شما به اشتراک گذاشته شود.");
+      showPopupToast("لطفاً ابتدا چت را در بله باز کنید تا کلید شما به اشتراک گذاشته شود.", "warning");
       return;
     }
 
@@ -560,18 +761,45 @@ document.addEventListener("DOMContentLoaded", async () => {
       });
 
       if (res && res.ok) {
-        alert("کلید شما به اشتراک گذاشته شد و فرایند تبادل کلید به اتمام رسید.");
+        showPopupToast("کلید شما به اشتراک گذاشته شد و فرایند تبادل کلید به اتمام رسید.", "success");
         await renderChatsList(searchInput.value.trim().toLowerCase());
       } else {
-        alert(
+        showPopupToast(
           "لطفاً ابتدا همین گفتگو را در تب بله باز کنید (یا مهلت زمانی درخواست به پایان رسیده است)."
-        );
+        , "warning");
       }
     } catch {
-      alert(
+      showPopupToast(
         "ارتباط با صفحه بله برقرار نشد. لطفاً صفحه بله را رفرش کنید و دوباره تلاش کنید."
-      );
+      , "warning");
     }
+  }
+
+
+  async function revokeHandshakeFromPopup(chat) {
+    if (
+      !(await showPopupConfirm(
+        `آیا می‌خواهید فرایند تبادل کلید با «${chat.displayName}» را لغو (باطل) کنید؟\n` +
+          "پس از لغو، محدودیت ارسال پیام در این چت برداشته می‌شود و می‌توانید پیام عادی ارسال کنید."
+      ))
+    ) {
+      return;
+    }
+
+    const tab = await findBaleTabForAction();
+    if (tab) {
+      try {
+        await chrome.tabs.sendMessage(tab.id, {
+          action: "cancel_handshake",
+          uid: chat.uid
+        });
+      } catch {}
+    }
+
+    await StorageManager.removePendingPeer(chat.messenger, chat.uid);
+    await StorageManager.removeChatConfig(chat.messenger, chat.uid);
+    showPopupToast("فرایند تبادل کلید با موفقیت لغو شد.", "info");
+    await renderChatsList(searchInput.value.trim().toLowerCase());
   }
 
   async function rejectPeerKeyFromPopup(chat) {
@@ -706,7 +934,10 @@ document.addEventListener("DOMContentLoaded", async () => {
             </div>
           `;
         } else if (hsState === "awaiting_ack" || hsState === "expired" || !chat.peerPublicKey) {
-          actionBlock = `<button type="button" class="btn small retry-btn">🔑 ارسال درخواست تبادل کلید جدید</button>`;
+          actionBlock = `
+            <button type="button" class="btn small retry-btn">🔑 ارسال درخواست تبادل کلید جدید</button>
+            <button type="button" class="btn small revoke-btn">❌ لغو و ابطال تبادل کلید</button>
+          `;
         } else if (hsState === "active") {
           actionBlock = `<button type="button" class="btn small retry-btn">🔄 درخواست تبادل کلید مجدد (تعویض کلید)</button>`;
         }
@@ -751,7 +982,6 @@ document.addEventListener("DOMContentLoaded", async () => {
         </div>
       `;
 
-      // ویرایش
       card.querySelector(".edit-btn").onclick = () => {
         if (pendingBanner) pendingBanner.style.display = "none";
         setSelectedMode(mode);
@@ -766,16 +996,14 @@ document.addEventListener("DOMContentLoaded", async () => {
         switchTab("tab-add-chat");
       };
 
-      // حذف
       card.querySelector(".del-btn").onclick = async () => {
-        if (confirm(`آیا چت «${chat.displayName}» از لیست رمزنگاری حذف شود؟`)) {
+        if (await showPopupConfirm(`آیا چت «${chat.displayName}» از لیست رمزنگاری حذف شود؟`)) {
           await StorageManager.removeChatConfig(chat.messenger, chat.uid);
           await StorageManager.removePendingPeer(chat.messenger, chat.uid);
           await renderChatsList(searchInput.value.trim().toLowerCase());
         }
       };
 
-      // تغییر وضعیت سوئیچ
       const toggleInput = card.querySelector(".toggle-switch input");
       toggleInput.onchange = async () => {
         const newState = await StorageManager.toggleChatEnabled(
@@ -788,12 +1016,11 @@ document.addEventListener("DOMContentLoaded", async () => {
           : "غیرفعال";
       };
 
-      // تأیید کد امنیتی
       const verifyBtn = card.querySelector(".verify-btn");
       if (verifyBtn) {
         verifyBtn.onclick = async () => {
           if (
-            !confirm(
+            !await showPopupConfirm(
               "آیا کد امنیتی را با مخاطب خود مقایسه کرده‌اید و مطابقت دارد؟"
             )
           ) {
@@ -807,22 +1034,24 @@ document.addEventListener("DOMContentLoaded", async () => {
         };
       }
 
-      // تایید کلید مخاطب و ارسال ACK
       const approveBtn = card.querySelector(".approve-peer-btn");
       if (approveBtn) {
         approveBtn.onclick = () => approvePeerKeyFromPopup(chat);
       }
 
-      // رد درخواست تبادل کلید
       const rejectBtn = card.querySelector(".reject-peer-btn");
       if (rejectBtn) {
         rejectBtn.onclick = () => rejectPeerKeyFromPopup(chat);
       }
 
-      // تلاش مجدد برای تبادل کلید (SYN)
       const retryBtn = card.querySelector(".retry-btn");
       if (retryBtn) {
         retryBtn.onclick = () => retryKeyExchange(chat);
+      }
+
+      const revokeBtn = card.querySelector(".revoke-btn");
+      if (revokeBtn) {
+        revokeBtn.onclick = () => revokeHandshakeFromPopup(chat);
       }
 
       listEl.appendChild(card);
@@ -830,13 +1059,14 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   // ---------------------------------------------------------------------------
-  // ۱۰. تعویض کلید هویت، تولید کلید و تست‌ها
+  // ۱۰. تب امنیت و پشتیبان‌گیری (تعویض هویت، Export/Import رمزنگاری‌شده و تنظیم زمان انقضا)
   // ---------------------------------------------------------------------------
+
   document.getElementById("btn-rotate-identity")?.addEventListener("click", async () => {
     if (
-      !confirm(
-        "آیا مطمئن هستید که می‌خواهید کلید هویت RSA خود را تغییر دهید؟\n" +
-          "کلید قبلی حذف می‌شود و برای ادامه گفتگو در چت‌های RSA باید درخواست تبادل کلید جدید ارسال کنید."
+      !await showPopupConfirm(
+        "آیا مطمئن هستید که می‌خواهید کلید هویت RSA خود را تعویض کنید؟\n" +
+          "کلید قبلی در تاریخچه محلی برای خواندن پیام‌های قدیم حفظ می‌شود و برای ارسال پیام جدید باید دوباره تبادل کلید انجام دهید."
       )
     ) {
       return;
@@ -847,117 +1077,221 @@ document.addEventListener("DOMContentLoaded", async () => {
 
     try {
       const newIdentity = await IdentityManager.regenerateIdentity();
+      const resetCount = await StorageManager.resetRsaChatsForIdentityRotation();
+      await renderChatsList(searchInput.value.trim().toLowerCase());
+
+      const baleTab = await findBaleTabForAction();
+      if (baleTab) {
+        try {
+          await chrome.tabs.sendMessage(baleTab.id, { action: "sync_after_backup" });
+        } catch {}
+      }
+
       if (fpEl) fpEl.textContent = newIdentity.fingerprint;
-      alert(
-        `کلید هویت جدید با موفقیت ساخته شد.\nاثرانگشت جدید: ${newIdentity.fingerprint}`
+      showPopupToast(
+        resetCount > 0
+          ? `کلید هویت جدید ساخته شد (${newIdentity.fingerprint}).\n${resetCount} چت RSA برای تبادل کلید مجدد بازنشانی شدند.`
+          : `کلید هویت جدید با موفقیت ساخته شد.\nاثرانگشت جدید: ${newIdentity.fingerprint}`,
+        "success",
+        5500
       );
     } catch (err) {
-      alert(`خطا در تولید مجدد کلید هویت: ${err.message}`);
+      showPopupToast(`خطا در تعویض کلید هویت: ${err.message}`, "warning");
       renderIdentityFingerprint();
     }
   });
 
-  const genKeyBtn = document.getElementById("btn-gen-key");
-  const genKeyInput = document.getElementById("generated-key");
-  const fpCode = document.getElementById("key-fingerprint");
+  // پشتیبان‌گیری و بازیابی رمزنگاری‌شده
+  const backupPwdInput = document.getElementById("backup-password");
+  const toggleBackupPwdBtn = document.getElementById("btn-toggle-backup-pwd");
+  const backupStatusEl = document.getElementById("backup-status");
 
-  genKeyBtn.addEventListener("click", async () => {
-    const newKey = CryptoEngine.generateRandomKeyBase64();
-    genKeyInput.value = newKey;
-    fpCode.textContent = await CryptoEngine.getKeyFingerprint(newKey);
-  });
-
-  document.getElementById("btn-copy-key").addEventListener("click", () => {
-    if (!genKeyInput.value) return;
-    navigator.clipboard.writeText(genKeyInput.value);
-    alert("کلید با موفقیت در کلیپ‌بورد کپی شد.");
-  });
-
-  document.getElementById("btn-test-crypto").addEventListener("click", async () => {
-    const out = document.getElementById("test-result");
-    out.textContent =
-      "در حال اجرای اشتقاق PBKDF2 (۶۰۰٬۰۰۰ دور) و رمزنگاری AES-256-GCM...";
-
+  function showBackupStatus(message, isError = false) {
+    showPopupToast(message, isError ? "error" : "success", 5000);
+    if (!backupStatusEl) return;
+    backupStatusEl.style.display = "block";
+    backupStatusEl.className = `backup-status ${isError ? "error" : "success"}`;
+    backupStatusEl.textContent = message;
     try {
-      const testPass =
-        genKeyInput.value || "sample-test-vector-pass-2026";
-      const samplePlaintext =
-        "سلام! این یک پیام آزمایشی فوق‌محرمانه است 🔒\nخط دوم با کاراکترهای فارسی و خط جدید.";
-      const t0 = performance.now();
+      backupStatusEl.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch {}
+  }
 
-      const fp = await CryptoEngine.getKeyFingerprint(testPass);
-      const encrypted = await CryptoEngine.encrypt(samplePlaintext, testPass);
-      const decrypted = await CryptoEngine.decrypt(encrypted, testPass);
-      const t1 = performance.now();
-
-      const passed = decrypted === samplePlaintext && encrypted.startsWith(CONSTANTS.PREFIXES.PASSWORD);
-      out.textContent = [
-        `وضعیت تست: ${passed ? "✅ موفق (PASS)" : "❌ ناموفق (FAIL)"}`,
-        `پیشوند پیام: ${CONSTANTS.PREFIXES.PASSWORD}`,
-        `مدت زمان اجرا: ${(t1 - t0).toFixed(1)} میلی‌ثانیه`,
-        `اثر انگشت کلید: ${fp}`,
-        `طول Ciphertext: ${encrypted.length} کاراکتر`,
-        `پیش‌نمایش رمزشده: ${encrypted.substring(0, 40)}...`,
-        `متن رمزگشایی‌شده: ${decrypted}`
-      ].join("\n");
-    } catch (err) {
-      out.textContent = `❌ خطا در تست: ${err.message}`;
+  toggleBackupPwdBtn?.addEventListener("click", () => {
+    if (!backupPwdInput) return;
+    if (backupPwdInput.type === "password") {
+      backupPwdInput.type = "text";
+      toggleBackupPwdBtn.textContent = "🙈";
+    } else {
+      backupPwdInput.type = "password";
+      toggleBackupPwdBtn.textContent = "👁️";
     }
   });
 
-  document.getElementById("btn-test-rsa").addEventListener("click", async () => {
-    const out = document.getElementById("rsa-test-result");
-    out.textContent =
-      "در حال تولید کلیدهای RSA/ECDSA و اجرای تست رمزنگاری هیبریدی...";
+  document.getElementById("btn-export-backup")?.addEventListener("click", async () => {
+    const pwd = backupPwdInput ? backupPwdInput.value : "";
+    if (!pwd || pwd.length < 8) {
+      if (backupPwdInput) {
+        backupPwdInput.classList.add("input-error");
+        backupPwdInput.focus();
+      }
+      showBackupStatus("⚠️ رمز فایل پشتیبان ضعیف است! لطفاً یک رمز حداقل ۸ کاراکتری وارد کنید.", true);
+      return;
+    }
+    if (backupPwdInput) backupPwdInput.classList.remove("input-error");
 
     try {
-      const [identityA, identityB] = await Promise.all([
-        CryptoEngine.generateIdentity(),
-        CryptoEngine.generateIdentity()
-      ]);
-      const message =
-        "سلام! این یک پیام آزمایشی RSA است 🔐\nخط دوم با متن فارسی.";
+      const identity = await IdentityManager.getIdentity();
+      const encryptedChats = await StorageManager.getEncryptedChats();
+      const recoveredPeerKeys = await StorageManager.getAllRecoveredPeerKeys();
+      const ttlMinutes = 10;
 
-      const t0 = performance.now();
-      const encrypted = await CryptoEngine.encryptHybrid(message, {
-        peerEncryptionPublicKeySpki: identityB.encryption.publicKeySpki,
-        ownEncryptionPublicKeySpki: identityA.encryption.publicKeySpki,
-        ownSigningPrivateKeyJwk: identityA.signing.privateKeyJwk,
-        senderFingerprint: identityA.fingerprint
+      const rawPayload = JSON.stringify({
+        format: "pardag-backup-v1",
+        exportedAt: Date.now(),
+        identity,
+        encryptedChats,
+        recoveredPeerKeys,
+        keyExchangeTtlMinutes: ttlMinutes
       });
 
-      const result = await CryptoEngine.decryptHybrid(encrypted, {
-        privateKeyJwk: identityB.encryption.privateKeyJwk,
-        signingPublicKeySpki: identityA.signing.publicKeySpki
-      });
+      const encryptedBlob = await CryptoEngine.encrypt(rawPayload, pwd);
+      const fileContent = JSON.stringify(
+        {
+          app: "Pardag E2EE",
+          version: 1,
+          fingerprint: identity.fingerprint,
+          createdAt: new Date().toISOString(),
+          payload: encryptedBlob
+        },
+        null,
+        2
+      );
 
-      const t1 = performance.now();
-      const passed = result.plaintext === message && encrypted.startsWith(CONSTANTS.PREFIXES.HYBRID);
+      const blob = new Blob([fileContent], { type: "application/json;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      const dateStr = new Date().toISOString().slice(0, 10);
+      a.href = url;
+      a.download = `pardag-backup-${identity.fingerprint}-${dateStr}.pardag`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
 
-      let tamperDetected = false;
-      try {
-        const tampered = encrypted.slice(0, -6) + "AAAAAA";
-        await CryptoEngine.decryptHybrid(tampered, {
-          privateKeyJwk: identityB.encryption.privateKeyJwk,
-          signingPublicKeySpki: identityA.signing.publicKeySpki
-        });
-      } catch {
-        tamperDetected = true;
+      await chrome.storage.local.set({ backupCompleted: true });
+      const remBanner = document.getElementById("backup-reminder-banner");
+      if (remBanner) remBanner.style.display = "none";
+      showBackupStatus(
+        `✅ فایل پشتیبان رمزنگاری‌شده با موفقیت دانلود شد (اثرانگشت: ${identity.fingerprint}).`
+      );
+    } catch (err) {
+      showBackupStatus(`❌ خطا در ساخت فایل پشتیبان: ${err.message}`, true);
+    }
+  });
+
+  const backupModeBtns = document.querySelectorAll(".backup-mode-btn");
+  const exportPanel = document.getElementById("backup-panel-export");
+  const importPanel = document.getElementById("backup-panel-import");
+
+  backupModeBtns.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const mode = btn.dataset.backupMode;
+      backupModeBtns.forEach((b) => b.classList.toggle("active", b === btn));
+      if (exportPanel) exportPanel.style.display = mode === "export" ? "flex" : "none";
+      if (importPanel) importPanel.style.display = mode === "import" ? "flex" : "none";
+    });
+  });
+
+  document.getElementById("import-backup-file")?.addEventListener("change", (e) => {
+    const file = e.target?.files?.[0];
+    const label = document.getElementById("import-file-label");
+    const nameEl = document.getElementById("import-file-name");
+    if (!label || !nameEl) return;
+    if (file) {
+      nameEl.textContent = file.name;
+      label.classList.add("has-file");
+    } else {
+      nameEl.textContent = "انتخاب فایل پشتیبان";
+      label.classList.remove("has-file");
+    }
+  });
+
+  document.getElementById("btn-import-backup")?.addEventListener("click", async () => {
+    const fileInput = document.getElementById("import-backup-file");
+    const file = fileInput?.files?.[0];
+    if (!file) {
+      showBackupStatus("لطفاً ابتدا فایل پشتیبان (.pardag) را انتخاب کنید.", true);
+      return;
+    }
+
+    const pwd = backupPwdInput ? backupPwdInput.value : "";
+    if (!pwd || pwd.length < 8) {
+      showBackupStatus("لطفاً رمز عبور فایل پشتیبان را وارد کنید.", true);
+      backupPwdInput?.focus();
+      return;
+    }
+
+    try {
+      const text = await file.text();
+      let encryptedPayload = text.trim();
+      if (encryptedPayload.startsWith("{")) {
+        const wrapper = JSON.parse(encryptedPayload);
+        encryptedPayload = wrapper.payload;
       }
 
-      out.textContent = [
-        `وضعیت تست: ${passed ? "✅ موفق (PASS)" : "❌ ناموفق (FAIL)"}`,
-        `پیشوند پیام: ${CONSTANTS.PREFIXES.HYBRID}`,
-        `تشخیص دستکاری: ${tamperDetected ? "✅ بله" : "❌ خیر"}`,
-        `مدت زمان: ${(t1 - t0).toFixed(1)} میلی‌ثانیه`,
-        `هویت A: ${identityA.fingerprint}`,
-        `هویت B: ${identityB.fingerprint}`,
-        `طول پیام رمزشده: ${encrypted.length} کاراکتر`,
-        `پیش‌نمایش: ${encrypted.substring(0, 48)}...`,
-        `متن رمزگشایی‌شده: ${result.plaintext}`
-      ].join("\n");
-    } catch (err) {
-      out.textContent = `❌ خطا در تست RSA: ${err.message}`;
+      if (!encryptedPayload) {
+        throw new Error("فرمت فایل پشتیبان نامعتبر است.");
+      }
+
+      const decryptedJson = await CryptoEngine.decrypt(encryptedPayload, pwd);
+      const parsed = JSON.parse(decryptedJson);
+
+      if (!parsed || parsed.format !== "pardag-backup-v1" || !IdentityManager.isValid(parsed.identity)) {
+        throw new Error("محتوای فایل پشتیبان معتبر نیست.");
+      }
+
+      if (
+        !await showPopupConfirm(
+          `فایل پشتیبان با اثرانگشت ${parsed.identity.fingerprint} تایید شد.\n` +
+            "آیا مطمئن هستید که می‌خواهید هویت و تنظیمات چت‌های ذخیره‌شده بازیابی شوند؟"
+        )
+      ) {
+        return;
+      }
+
+      const toStore = {
+        [CONSTANTS.STORAGE_KEYS.IDENTITY]: parsed.identity,
+        [CONSTANTS.STORAGE_KEYS.ENCRYPTED_CHATS]: parsed.encryptedChats || {},
+        [CONSTANTS.STORAGE_KEYS.RECOVERED_PEER_KEYS]: parsed.recoveredPeerKeys || {}
+      };
+
+      await chrome.storage.local.set(toStore);
+      IdentityManager.clearCache();
+
+      renderIdentityFingerprint();
+  await initOnboardingCard();
+  await initBackupReminder();
+      await renderChatsList();
+
+      let syncedLive = false;
+      const baleTab = await findBaleTabForAction();
+      if (baleTab) {
+        try {
+          const res = await chrome.tabs.sendMessage(baleTab.id, {
+            action: "sync_after_backup"
+          });
+          if (res && res.ok) syncedLive = true;
+        } catch {}
+      }
+
+      showBackupStatus(
+        syncedLive
+          ? `✅ هویت (${parsed.identity.fingerprint}) و چت‌ها بازیابی و صفحه بله به‌صورت خودکار همگام‌سازی شد.`
+          : `✅ هویت (${parsed.identity.fingerprint}) و چت‌ها با موفقیت بازیابی شدند.`
+      );
+    } catch {
+      showBackupStatus("❌ رمز عبور اشتباه است یا فایل پشتیبان آسیب دیده است.", true);
     }
   });
 
@@ -983,11 +1317,107 @@ document.addEventListener("DOMContentLoaded", async () => {
     return p.innerHTML;
   }
 
+
+  // ---------------------------------------------------------------------------
+  // ۱۲. راهنمای چندمرحله‌ای اولین نصب (Onboarding Wizard)
+  // ---------------------------------------------------------------------------
+  async function initOnboardingCard() {
+    const backdrop = document.getElementById("onboarding-wizard-backdrop");
+    const prevBtn = document.getElementById("wizard-prev-btn");
+    const nextBtn = document.getElementById("wizard-next-btn");
+    if (!backdrop || !prevBtn || !nextBtn) return;
+
+    const prefs = await chrome.storage.local.get([
+      "onboardingCompleted",
+      "onboardingDismissed"
+    ]);
+    if (prefs.onboardingCompleted || prefs.onboardingDismissed) {
+      backdrop.style.display = "none";
+      return;
+    }
+
+    const tabs = Array.from(backdrop.querySelectorAll(".wizard-step-tab"));
+    const panes = Array.from(backdrop.querySelectorAll(".wizard-pane"));
+    const totalSteps = panes.length;
+    let currentStep = 0;
+
+    const renderStep = () => {
+      tabs.forEach((tab, idx) => {
+        tab.classList.toggle("active", idx === currentStep);
+        tab.classList.toggle("done", idx < currentStep);
+      });
+      panes.forEach((pane, idx) => {
+        pane.classList.toggle("active", idx === currentStep);
+      });
+      prevBtn.style.display = currentStep > 0 ? "inline-flex" : "none";
+      nextBtn.textContent = currentStep === totalSteps - 1 ? "پایان" : "بعدی";
+    };
+
+    prevBtn.onclick = () => {
+      if (currentStep > 0) {
+        currentStep -= 1;
+        renderStep();
+      }
+    };
+
+    nextBtn.onclick = async () => {
+      if (currentStep < totalSteps - 1) {
+        currentStep += 1;
+        renderStep();
+      } else {
+        backdrop.style.display = "none";
+        await chrome.storage.local.set({
+          onboardingCompleted: true,
+          onboardingDismissed: true
+        });
+      }
+    };
+
+    renderStep();
+    backdrop.style.display = "flex";
+  }
+
+
+  async function initBackupReminder() {
+    const banner = document.getElementById("backup-reminder-banner");
+    const goBtn = document.getElementById("btn-go-backup");
+    const dismissBtn = document.getElementById("btn-dismiss-backup-reminder");
+    if (!banner) return;
+
+    const [chats, prefs] = await Promise.all([
+      StorageManager.getEncryptedChats(),
+      chrome.storage.local.get(["backupCompleted", "backupReminderDismissed"])
+    ]);
+
+    const hasActiveRsa = Object.values(chats || {}).some(
+      (c) => c && c.mode === "rsa" && c.handshakeState === "active" && c.peerPublicKey
+    );
+
+    if (hasActiveRsa && !prefs.backupCompleted && !prefs.backupReminderDismissed) {
+      banner.style.display = "flex";
+    }
+
+    goBtn?.addEventListener("click", () => {
+      switchTab("tab-keys");
+      document.getElementById("backup-password")?.focus();
+    });
+
+    dismissBtn?.addEventListener("click", async () => {
+      banner.style.display = "none";
+      await chrome.storage.local.set({ backupReminderDismissed: true });
+    });
+  }
+
   // ---------------------------------------------------------------------------
   // راه‌اندازی
   // ---------------------------------------------------------------------------
   updateModeUI();
   await checkAndApplyChatContext();
+  await initOnboardingCard();
+  await initBackupReminder();
   await renderChatsList();
   renderIdentityFingerprint();
+  const activeTabBtn = document.querySelector(".tab-btn.active");
+  if (activeTabBtn) positionTabIndicator(activeTabBtn, false);
+  window.scrollTo(0, 0);
 });
