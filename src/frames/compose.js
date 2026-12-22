@@ -37,8 +37,14 @@ function updateSendButton() {
   sendBtn.disabled = sending || !permission.ok || !input.value.trim();
 }
 
-function setStatus(text, { error = false, actions = [] } = {}) {
+let statusTimer = null;
+function setStatus(text, { error = false, actions = [], sticky = false } = {}) {
   const bar = $("status-bar");
+  clearTimeout(statusTimer);
+  // اعلان‌های موفقیت پس از چند ثانیه بسته می‌شوند تا قاب به اندازه کادر بله برگردد
+  if (text && !error && !sticky && !/\.\.\.$/.test(text)) {
+    statusTimer = setTimeout(() => setStatus(""), 8000);
+  }
   if (!text) {
     bar.hidden = true;
     return;
@@ -74,7 +80,9 @@ function renderState() {
   };
 
   const mode = chat ? chat.mode || (chat.password ? "password" : "rsa") : null;
-  $("lock-label").textContent = `🔒 ${ctx.displayName || ctx.uid} · ${mode === "password" ? "کلید مشترک" : "تبادل کلید"}`;
+  const label = `${ctx.displayName || ctx.uid} · ${mode === "password" ? "کلید مشترک" : "تبادل کلید"}`;
+  $("lock-label").title = `رمزنگاری فعال: ${label}`;
+  input.placeholder = `پیام محافظت‌شده${ctx.displayName ? ` به ${ctx.displayName}` : ""}...`;
   $("verify-chip").hidden = !(permission.ok && mode === "rsa" && !chat.verified);
 
   if (permission.ok) {

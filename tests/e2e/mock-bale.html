@@ -10,8 +10,11 @@
   .message { max-width:70%; padding:8px 12px; border-radius:12px; }
   .message-out { align-self:flex-start; background:#dcfce7; }
   .message-in { align-self:flex-end; background:#f1f5f9; }
-  .composer { display:flex; align-items:center; gap:8px; padding:8px 12px; border-top:1px solid #ddd; }
-  #editable-message-text { flex:1; min-height:40px; border:1px solid #ccc; border-radius:10px; padding:8px; }
+  #messages { background:#e5e7eb; }
+  .composer { display:flex; align-items:center; gap:12px; padding:16px 16px; background:#fff; }
+  .composer .icon { width:36px; height:36px; border-radius:50%; border:0; background:transparent; font-size:22px; }
+  #editable-message-text { flex:1; min-height:24px; padding:10px 8px; outline:none; }
+  #editable-message-text:empty::before { content:"پیام خود را بنویسید..."; color:#94a3b8; }
 </style>
 </head>
 <body>
@@ -19,8 +22,11 @@
   <div id="messages" role="list"></div>
   <div class="composer">
     <input type="file" id="attach" style="display:none">
+    <button type="button" class="icon" aria-label="Voice">🎙️</button>
     <div contenteditable="true" role="textbox" id="editable-message-text"></div>
-    <button type="button" aria-label="ارسال" class="send-btn">➤</button>
+    <button type="button" class="icon" aria-label="Emoji">🙂</button>
+    <button type="button" class="icon" aria-label="Attach">⊕</button>
+    <button type="button" aria-label="ارسال" class="send-btn icon">➤</button>
   </div>
 <script>
   window.__outbox = [];

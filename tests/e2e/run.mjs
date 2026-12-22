@@ -168,6 +168,13 @@ try {
     });
     assert.ok(!sent.includes("سلام"), "sent text must be ciphertext");
     sentCiphertext = sent;
+    if (process.env.E2E_SCREENSHOTS) {
+      await sleep(400);
+      await alice.page.screenshot({
+        path: path.join(process.env.E2E_SCREENSHOTS, "compose.png"),
+        clip: { x: 0, y: 560, width: 1280, height: 160 }
+      });
+    }
 
     const typed = await alice.page.evaluate(() => window.__typed.join("\n"));
     assert.ok(!typed.includes("سلام"), "Bale's input must never see the plaintext");

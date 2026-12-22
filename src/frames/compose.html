@@ -22,16 +22,12 @@
       <span id="status-actions" class="actions"></span>
     </div>
     <div class="row">
-      <div class="side">
-        <button type="button" id="btn-attach" class="icon" title="ارسال فایل رمزنگاری‌شده">📎</button>
-        <button type="button" id="btn-hide" class="icon small" title="استفاده موقت از کادر خود بله (برای استیکر، صدا و فایل رمزنگاری‌نشده)">⤓</button>
-      </div>
+      <button type="button" id="btn-attach" class="icon" title="ارسال فایل رمزنگاری‌شده">📎</button>
       <div class="field">
-        <div class="meta">
-          <span id="lock-label" class="lock">🔒</span>
-          <span id="verify-chip" class="chip warn" hidden title="کد امنیتی را با مخاطب مقایسه کنید">⚠️ تأییدنشده</span>
-        </div>
+        <span id="lock-label" class="lock" title="">🔒</span>
         <textarea id="input" rows="1" dir="auto" spellcheck="true" autocomplete="off" placeholder="پیام محافظت‌شده..."></textarea>
+        <span id="verify-chip" class="chip warn" hidden title="هویت مخاطب تأیید نشده؛ برای مقایسه کد امنیتی بزنید">⚠️</span>
+        <button type="button" id="btn-hide" class="icon tiny" title="استفاده موقت از کادر خود بله (برای استیکر، صدا و فایل رمزنگاری‌نشده)">⤓</button>
       </div>
       <button type="button" id="btn-send" class="send" title="ارسال رمزنگاری‌شده" disabled>➤</button>
     </div>

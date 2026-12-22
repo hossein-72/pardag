@@ -138,7 +138,7 @@ export class ProtectedFrames {
     host.appendChild(iframe);
     document.body.appendChild(host);
 
-    this.compose = { token, host, iframe, uid: state.uid, editing, state, height: 58 };
+    this.compose = { token, host, iframe, uid: state.uid, editing, state, height: 48 };
     this.hidden = this.hidden && !editing;
     this.updateVisibility();
     this.position();
@@ -222,15 +222,18 @@ export class ProtectedFrames {
     const rect = this.controller.getComposerRect();
     const vh = window.innerHeight;
     const vw = window.innerWidth;
-    const wanted = Math.max(52, this.compose.height || 58);
+    const wanted = Math.max(40, this.compose.height || 48);
     const s = this.compose.host.style;
 
     if (rect && rect.width > 120) {
+      // تا جایی که محتوا جا می‌شود، قاب دقیقاً روی کادر بله قرار می‌گیرد؛
+      // فقط وقتی متن چندخطی یا نوار وضعیت اضافه شود، از پایین کادر به سمت بالا بزرگ می‌شود.
       const height = Math.min(Math.max(wanted, rect.height), Math.round(vh * 0.6));
       const bottom = Math.min(vh, rect.bottom);
+      const top = height <= rect.height ? rect.top : bottom - height;
       s.left = `${Math.round(rect.left)}px`;
       s.width = `${Math.round(rect.width)}px`;
-      s.top = `${Math.round(bottom - height)}px`;
+      s.top = `${Math.round(top)}px`;
       s.height = `${Math.round(height)}px`;
     } else {
       // اگر کادر پیام بله پیدا نشد، قاب را به‌صورت شناور در پایین صفحه نشان می‌دهیم
