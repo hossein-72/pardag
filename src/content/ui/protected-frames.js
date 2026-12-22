@@ -1,0 +1,371 @@
+import { CONSTANTS } from '../../shared/constants.js';
+import { MessageDecorator } from './message-decorator.js';
+
+/**
+ * مدیریت قاب‌های محافظت‌شده در صفحه بله:
+ *   - قاب نوشتن (compose.html) روی کادر پیام بله قرار می‌گیرد. کاربر در آن تایپ می‌کند، رمزنگاری داخل
+ *     همان قاب انجام می‌شود و فقط متن رمزشده به کادر پیام بله داده می‌شود.
+ *   - قاب خواننده (reader.html) داخل هر حباب پیام رمزنگاری‌شده قرار می‌گیرد و پیام را خودش رمزگشایی می‌کند.
+ *
+ * این قاب‌ها مبدأ chrome-extension دارند، پس اسکریپت‌های صفحه بله نمی‌توانند محتوای آن‌ها را بخوانند.
+ */
+
+const EXT_ORIGIN = new URL(chrome.runtime.getURL("/")).origin;
+const READER_URL = chrome.runtime.getURL("src/frames/reader.html");
+const COMPOSE_URL = chrome.runtime.getURL("src/frames/compose.html");
+const COMPOSE_HOST_ID = "pardag-compose-host";
+const RESTORE_BTN_ID = "pardag-compose-restore";
+
+function newToken() {
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function parseRgb(color) {
+  const m = String(color || "").match(/rgba?\(([^)]+)\)/);
+  if (!m) return null;
+  const [r, g, b, a = "1"] = m[1].split(",").map((x) => x.trim());
+  return { r: Number(r), g: Number(g), b: Number(b), a: Number(a) };
+}
+
+function isLightColor(color) {
+  const c = parseRgb(color);
+  if (!c) return false;
+  return (0.299 * c.r + 0.587 * c.g + 0.114 * c.b) / 255 > 0.6;
+}
+
+function effectiveBackground(el) {
+  let node = el;
+  for (let i = 0; i < 12 && node && node.nodeType === 1; i++, node = node.parentElement) {
+    const bg = getComputedStyle(node).backgroundColor;
+    const c = parseRgb(bg);
+    if (c && c.a > 0.5) return bg;
+  }
+  return getComputedStyle(document.body).backgroundColor || "rgb(255, 255, 255)";
+}
+
+export class ProtectedFrames {
+  constructor(controller) {
+    this.controller = controller;
+    this.readers = new Map();
+    this.compose = null;
+    this.pendingFiles = new Map();
+    this.hidden = false;
+    this.positionTimer = null;
+    window.addEventListener("message", (e) => this.onWindowMessage(e));
+    window.addEventListener("resize", () => this.position());
+  }
+
+  // -------------------------------------------------------------------------
+  // قاب خواننده
+  // -------------------------------------------------------------------------
+
+  mountReader(el, ciphertext) {
+    const chat = this.controller.getChatIdentity();
+    const token = newToken();
+    const iframe = document.createElement("iframe");
+    iframe.className = "bale-enc-reader-frame";
+    iframe.dataset.baleEncUi = "1";
+    iframe.setAttribute("title", "پیام رمزنگاری‌شده پردگ");
+    iframe.setAttribute("allowtransparency", "true");
+    iframe.style.cssText =
+      "display:block;width:100%;min-width:180px;height:24px;border:0;margin:0;padding:0;background:transparent;color-scheme:light;overflow:hidden;";
+    iframe.src = `${READER_URL}#t=${token}`;
+
+    MessageDecorator.mountUI(el, iframe, ciphertext);
+    this.readers.set(token, { ciphertext, messenger: chat.messenger, uid: chat.uid, el, iframe });
+    this.pruneReaders();
+  }
+
+  pruneReaders() {
+    if (this.readers.size < 50) return;
+    for (const [token, entry] of this.readers) {
+      if (!entry.iframe.isConnected) this.readers.delete(token);
+    }
+  }
+
+  readerStyle(el) {
+    const color = el.dataset.baleEncOrigColor || getComputedStyle(el).color;
+    return {
+      color,
+      fontSize: el.dataset.baleEncOrigFontSize || getComputedStyle(el).fontSize,
+      fontFamily: getComputedStyle(el).fontFamily,
+      dark: isLightColor(color)
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // قاب نوشتن
+  // -------------------------------------------------------------------------
+
+  isComposeActive() {
+    return Boolean(this.compose && this.compose.host.isConnected && !this.hidden);
+  }
+
+  /**
+   * @param {{messenger:string, uid:string, displayName:string, chatType:string, editing?:string|null}} state
+   */
+  ensureCompose(state) {
+    const editing = state.editing || null;
+    if (
+      this.compose &&
+      this.compose.host.isConnected &&
+      this.compose.uid === state.uid &&
+      this.compose.editing === editing
+    ) {
+      this.compose.state = state;
+      this.position();
+      return;
+    }
+
+    this.removeCompose();
+    if (editing) this.hidden = false;
+
+    const token = newToken();
+    const host = document.createElement("div");
+    host.id = COMPOSE_HOST_ID;
+    host.dataset.baleEncUi = "1";
+    host.style.cssText =
+      "position:fixed;z-index:2147483000;left:0;top:0;width:0;height:0;display:block;pointer-events:auto;";
+
+    const iframe = document.createElement("iframe");
+    iframe.setAttribute("title", "کادر نوشتن محافظت‌شده پردگ");
+    iframe.setAttribute("allowtransparency", "true");
+    iframe.setAttribute("allow", "clipboard-read; clipboard-write");
+    iframe.style.cssText =
+      "display:block;width:100%;height:100%;border:0;margin:0;padding:0;background:transparent;color-scheme:light;";
+    iframe.src = `${COMPOSE_URL}#t=${token}`;
+    host.appendChild(iframe);
+    document.body.appendChild(host);
+
+    this.compose = { token, host, iframe, uid: state.uid, editing, state, height: 58 };
+    this.hidden = this.hidden && !editing;
+    this.updateVisibility();
+    this.position();
+
+    if (!this.positionTimer) {
+      this.positionTimer = setInterval(() => this.position(), 300);
+    }
+  }
+
+  removeCompose() {
+    if (this.compose) {
+      this.compose.host.remove();
+      this.compose = null;
+    }
+    document.getElementById(RESTORE_BTN_ID)?.remove();
+    if (this.positionTimer) {
+      clearInterval(this.positionTimer);
+      this.positionTimer = null;
+    }
+  }
+
+  setHidden(hidden) {
+    this.hidden = Boolean(hidden);
+    this.updateVisibility();
+  }
+
+  updateVisibility() {
+    if (!this.compose) return;
+    this.compose.host.style.display = this.hidden ? "none" : "block";
+    let btn = document.getElementById(RESTORE_BTN_ID);
+    if (this.hidden) {
+      if (!btn) {
+        btn = document.createElement("button");
+        btn.id = RESTORE_BTN_ID;
+        btn.type = "button";
+        btn.dataset.baleEncUi = "1";
+        btn.textContent = "🔒 کادر محافظت‌شده پردگ";
+        btn.title = "بازگشت به نوشتن محافظت‌شده (متن تایپ‌شده در کادر بله از دید صفحه بله پنهان نیست)";
+        btn.onclick = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          this.setHidden(false);
+          this.focusCompose();
+        };
+        document.body.appendChild(btn);
+      }
+      this.positionRestoreButton(btn);
+    } else if (btn) {
+      btn.remove();
+    }
+  }
+
+  positionRestoreButton(btn) {
+    const rect = this.controller.getComposerRect();
+    btn.style.cssText =
+      "position:fixed;z-index:2147483000;padding:4px 10px;border-radius:14px;border:1px solid #10b981;" +
+      "background:#ecfdf5;color:#047857;font:600 11.5px system-ui,sans-serif;cursor:pointer;direction:rtl;" +
+      (rect
+        ? `left:${Math.round(rect.left + 8)}px;top:${Math.round(Math.max(4, rect.top - 30))}px;`
+        : "left:16px;bottom:16px;");
+  }
+
+  focusCompose() {
+    if (!this.isComposeActive()) return;
+    try {
+      this.compose.iframe.focus();
+    } catch {
+      // ادامه
+    }
+  }
+
+  position() {
+    if (!this.compose) return;
+    if (!this.compose.host.isConnected) {
+      document.body.appendChild(this.compose.host);
+    }
+    const btn = document.getElementById(RESTORE_BTN_ID);
+    if (btn) this.positionRestoreButton(btn);
+    if (this.hidden) return;
+
+    const rect = this.controller.getComposerRect();
+    const vh = window.innerHeight;
+    const vw = window.innerWidth;
+    const wanted = Math.max(52, this.compose.height || 58);
+    const s = this.compose.host.style;
+
+    if (rect && rect.width > 120) {
+      const height = Math.min(Math.max(wanted, rect.height), Math.round(vh * 0.6));
+      const bottom = Math.min(vh, rect.bottom);
+      s.left = `${Math.round(rect.left)}px`;
+      s.width = `${Math.round(rect.width)}px`;
+      s.top = `${Math.round(bottom - height)}px`;
+      s.height = `${Math.round(height)}px`;
+    } else {
+      // اگر کادر پیام بله پیدا نشد، قاب را به‌صورت شناور در پایین صفحه نشان می‌دهیم
+      const width = Math.min(640, Math.round(vw * 0.9));
+      const height = Math.min(wanted, Math.round(vh * 0.6));
+      s.left = `${Math.round((vw - width) / 2)}px`;
+      s.width = `${width}px`;
+      s.top = `${Math.round(vh - height - 12)}px`;
+      s.height = `${height}px`;
+    }
+  }
+
+  composeStyle() {
+    const input = this.controller.adapter.getInputElement();
+    const ref = input || document.body;
+    const background = effectiveBackground(ref);
+    const color = getComputedStyle(ref).color;
+    return {
+      background,
+      color,
+      fontFamily: getComputedStyle(ref).fontFamily,
+      dark: !isLightColor(background)
+    };
+  }
+
+  // -------------------------------------------------------------------------
+  // پیام‌های قاب‌ها
+  // -------------------------------------------------------------------------
+
+  findFrameByToken(token) {
+    if (this.compose && this.compose.token === token) return { kind: "compose", entry: this.compose };
+    const reader = this.readers.get(token);
+    if (reader) return { kind: "reader", entry: reader };
+    return null;
+  }
+
+  onWindowMessage(event) {
+    if (event.origin !== EXT_ORIGIN) return;
+    const data = event.data;
+    if (!data || !data.pardagFrame || typeof data.token !== "string") return;
+    const found = this.findFrameByToken(data.token);
+    if (!found || event.source !== found.entry.iframe.contentWindow) return;
+
+    if (data.type === "pardag-frame-size") {
+      const h = Math.max(16, Math.min(4000, Number(data.height) || 0));
+      if (found.kind === "reader") {
+        found.entry.iframe.style.height = `${h}px`;
+      } else {
+        found.entry.height = h;
+        this.position();
+      }
+      return;
+    }
+
+    if (data.type === "pardag-reader-status" && found.kind === "reader") {
+      if (data.ok) delete found.entry.el.dataset.baleEncFailed;
+      else found.entry.el.dataset.baleEncFailed = "true";
+      return;
+    }
+
+    if (data.type === "pardag-compose-file" && found.kind === "compose") {
+      if (!(data.bytes instanceof ArrayBuffer) || typeof data.fileId !== "string") return;
+      if (!CONSTANTS.FILES.NAME_REGEX.test(String(data.name || ""))) return;
+      this.pendingFiles.set(data.fileId, { name: data.name, bytes: data.bytes, at: Date.now() });
+      for (const [id, f] of this.pendingFiles) {
+        if (Date.now() - f.at > 60000) this.pendingFiles.delete(id);
+      }
+    }
+  }
+
+  async waitForFile(fileId, timeoutMs = 5000) {
+    const start = Date.now();
+    while (Date.now() - start < timeoutMs) {
+      const f = this.pendingFiles.get(fileId);
+      if (f) {
+        this.pendingFiles.delete(fileId);
+        return f;
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+    return null;
+  }
+
+  /**
+   * پاسخ به درخواست‌های قاب‌ها (از طریق Service Worker).
+   */
+  async handleFrameRequest(msg) {
+    const found = this.findFrameByToken(msg.token);
+    if (!found) return { ok: false, error: "unknown_frame" };
+
+    if (found.kind === "reader") {
+      if (msg.action !== "reader-init") return { ok: false, error: "bad_action" };
+      const r = found.entry;
+      return {
+        ok: true,
+        ciphertext: r.ciphertext,
+        messenger: r.messenger,
+        uid: r.uid,
+        style: this.readerStyle(r.el)
+      };
+    }
+
+    const compose = found.entry;
+    const c = this.controller;
+    switch (msg.action) {
+      case "compose-init":
+        return {
+          ok: true,
+          ...compose.state,
+          editing: compose.editing,
+          style: this.composeStyle()
+        };
+      case "compose-send": {
+        const ciphertext = String(msg.payload?.ciphertext || "");
+        if (!CONSTANTS.isExactCiphertext(ciphertext)) return { ok: false, error: "bad_ciphertext" };
+        if (c.currentChatId !== compose.uid) return { ok: false, error: "chat_changed" };
+        return c.sendCiphertextFromFrame(ciphertext, Boolean(msg.payload?.isEdit && compose.editing));
+      }
+      case "compose-cancel-edit":
+        c.cancelProtectedEdit();
+        return { ok: true };
+      case "compose-hide":
+        this.setHidden(true);
+        return { ok: true };
+      case "compose-attach": {
+        const file = await this.waitForFile(String(msg.payload?.fileId || ""));
+        if (!file) return { ok: false, error: "file_not_received" };
+        if (c.currentChatId !== compose.uid) return { ok: false, error: "chat_changed" };
+        const method = await c.attachEncryptedFile(file.name, file.bytes);
+        return method ? { ok: true, method } : { ok: false, error: "attach_failed" };
+      }
+      case "compose-action":
+        return c.handleComposeAction(String(msg.payload?.action || ""));
+      default:
+        return { ok: false, error: "bad_action" };
+    }
+  }
+}

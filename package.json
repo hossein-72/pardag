@@ -1,0 +1,15 @@
+{
+  "name": "pardag",
+  "version": "2.0.0",
+  "private": true,
+  "description": "Pardag end-to-end encryption extension for Bale web",
+  "type": "module",
+  "scripts": {
+    "test": "node --test \"tests/unit/**/*.test.js\"",
+    "test:e2e": "node tests/e2e/run.mjs",
+    "check": "node scripts/check.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

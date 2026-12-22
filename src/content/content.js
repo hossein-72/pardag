@@ -6,6 +6,15 @@ import { CONSTANTS } from '../shared/constants.js';
 import { LockButtonUI } from './ui/lock-button.js';
 import { MessageDecorator } from './ui/message-decorator.js';
 import { ToastUI } from './ui/toast.js';
+import { ProtectedFrames } from './ui/protected-frames.js';
+import {
+  evaluateKeyExchange,
+  KX_ACTIONS,
+  sendPermission,
+  sendBlockedMessage,
+  getOwnOutstandingSession,
+  samePublicKeys
+} from '../shared/handshake.js';
 
 class ContentController {
   constructor(adapter) {
@@ -53,6 +62,14 @@ class ContentController {
     this.navIntervalId = null;
     this.messageObserver = null;
     this.contextInvalidated = false;
+
+    // حالت محافظت‌شده و قاب‌های افزونه
+    this.settings = { ...CONSTANTS.DEFAULT_SETTINGS };
+    this.frames = null;
+    this.programmaticInput = false;
+    this.protectedEditCiphertext = null;
+    this.autoAckInFlight = new Set();
+    this.lastFocusRedirectAt = 0;
   }
 
   isContextInvalidated(err = null) {
@@ -81,6 +98,14 @@ class ContentController {
       console.warn("[Pardag E2EE] draft prune failed:", err)
     );
 
+    this.settings = await StorageManager.getSettings();
+    this.frames = new ProtectedFrames(this);
+    MessageDecorator.configure({
+      protectedMode: Boolean(this.settings.protectedMode),
+      getChat: () => this.getChatIdentity(),
+      mountReader: (el, ciphertext) => this.frames.mountReader(el, ciphertext)
+    });
+
     await this.loadTerminatedSessions();
     this.keyExchangeTtlMs = await StorageManager.getKeyExchangeTtlMs();
     this.publishDraftGuardChats();
@@ -92,8 +117,110 @@ class ContentController {
     this.setupDraftGuard();
     this.setupStorageListener();
     this.setupMessageListener();
+    this.setupProtectedInputGuard();
   }
 
+  getChatIdentity() {
+    return { messenger: this.getMessenger(), uid: this.currentChatId };
+  }
+
+  isProtectedMode() {
+    return Boolean(this.settings && this.settings.protectedMode);
+  }
+
+  /**
+   * محدوده کادر پیام بله برای قرار دادن قاب نوشتن محافظت‌شده روی آن.
+   * عرض از کامپوزر و ارتفاع از خود کادر ورودی گرفته می‌شود تا نوار پاسخ/ویرایش بله پوشانده نشود.
+   */
+  getComposerRect() {
+    const inputEl = this.adapter.getInputElement();
+    if (!inputEl || !this.adapter.isElementVisible?.(inputEl)) return null;
+    const inputRect = inputEl.getBoundingClientRect();
+    if (inputRect.width <= 0 || inputRect.height <= 0) return null;
+
+    let left = inputRect.left;
+    let right = inputRect.right;
+    const composer = this.adapter.getComposerElement();
+    if (composer && composer.contains(inputEl)) {
+      const c = composer.getBoundingClientRect();
+      if (c.width > 0 && c.width < window.innerWidth * 0.98 && c.height < 320) {
+        left = Math.min(left, c.left);
+        right = Math.max(right, c.right);
+      }
+    }
+    const top = inputRect.top - 6;
+    const bottom = Math.min(window.innerHeight, inputRect.bottom + 6);
+    return { left, right, top, bottom, width: right - left, height: bottom - top };
+  }
+
+  /** نمایش یا حذف قاب نوشتن محافظت‌شده متناسب با وضعیت چت فعلی. */
+  updateProtectedCompose() {
+    if (!this.frames) return;
+    const config = this.currentChatConfig;
+    const shouldShow =
+      this.isProtectedMode() &&
+      this.currentChatId &&
+      config &&
+      config.enabled !== false &&
+      this.currentChatType !== "channel" &&
+      this.currentChatType !== "bot" &&
+      !this.adapter.isNonChatView?.();
+
+    if (!shouldShow) {
+      this.frames.removeCompose();
+      this.protectedEditCiphertext = null;
+      return;
+    }
+
+    this.frames.ensureCompose({
+      messenger: this.getMessenger(),
+      uid: this.currentChatId,
+      displayName: this.getDraftDisplayName(),
+      chatType: this.currentChatType,
+      editing: this.protectedEditCiphertext
+    });
+  }
+
+  /**
+   * در حالت محافظت‌شده نباید متنی در کادر پیام خود بله تایپ شود (اسکریپت‌های بله هر کلید را می‌بینند).
+   * تایپ و چسباندن در کادر بله متوقف و تمرکز به قاب محافظت‌شده منتقل می‌شود.
+   */
+  setupProtectedInputGuard() {
+    const isBaleInput = (target) => {
+      const inputEl = this.adapter.getInputElement();
+      return Boolean(inputEl && target && (inputEl === target || inputEl.contains(target)));
+    };
+
+    const guard = (e) => {
+      if (!e.isTrusted || this.programmaticInput) return;
+      if (!this.frames || !this.frames.isComposeActive()) return;
+      if (!isBaleInput(e.target)) return;
+      if (e.type === "keydown") {
+        const producesInput = e.key.length === 1 || e.key === "Enter" || e.key === "Backspace" || e.key === "Delete";
+        if (!producesInput || ((e.ctrlKey || e.metaKey) && !["v", "V", "x", "X"].includes(e.key))) return;
+      }
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      this.frames.focusCompose();
+    };
+
+    for (const type of ["keydown", "keypress", "beforeinput", "paste", "drop", "cut"]) {
+      document.addEventListener(type, guard, true);
+    }
+
+    document.addEventListener(
+      "focusin",
+      (e) => {
+        if (this.programmaticInput || !this.frames || !this.frames.isComposeActive()) return;
+        if (!isBaleInput(e.target)) return;
+        const now = Date.now();
+        if (now - this.lastFocusRedirectAt < 250) return;
+        this.lastFocusRedirectAt = now;
+        this.frames.focusCompose();
+      },
+      true
+    );
+  }
   async loadTerminatedSessions() {
     try {
       this.terminatedSessions = (await StorageManager.getTerminatedSessions()) || {};
@@ -200,9 +327,11 @@ class ContentController {
         ""
       : "";
 
+    if (isChatSwitch) this.protectedEditCiphertext = null;
     this.handleDraftChatChange(previousUid, uid);
 
     this.renderLockUI();
+    this.updateProtectedCompose();
     this.notifyPendingPeer();
     this.scanAllMessages({ isInitialHistoryScan: isChatSwitch });
 
@@ -212,46 +341,45 @@ class ContentController {
   }
 
   async checkPendingHandshakeExpiration() {
-    if (!this.currentChatId || this.currentChatType !== "private") return;
-    const messenger = this.getMessenger();
-    const uid = this.currentChatId;
-    const now = Date.now();
+    if (!this.currentChatId || this.currentChatType === "group") return;
+    if (this.expirationCheckInFlight) return;
+    this.expirationCheckInFlight = true;
+    try {
+      const messenger = this.getMessenger();
+      const uid = this.currentChatId;
+      const now = Date.now();
 
-    const candidate =
-      (this.currentChatConfig && this.currentChatConfig.pendingCandidate) ||
-      this.pendingPeer;
+      const candidate =
+        (this.currentChatConfig && this.currentChatConfig.pendingCandidate) ||
+        this.pendingPeer;
 
-    if (candidate) {
-      const ts = Number(candidate.peerKeyTimestamp) || 0;
-      if (!ts || now - ts > this.keyExchangeTtlMs) {
+      if (candidate && CryptoEngine.isKeyExchangeExpired({ timestamp: candidate.peerKeyTimestamp }, this.keyExchangeTtlMs, now)) {
         await this.expireTargetPendingRequest(candidate, false);
       }
-    }
 
-    if (
-      this.currentChatConfig &&
-      this.getMode(this.currentChatConfig) === "rsa" &&
-      this.currentChatConfig.handshakeState === CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK
-    ) {
-      const announcedAt = Number(this.currentChatConfig.lastAnnouncedAt) || 0;
-      if (announcedAt > 0 && now - announcedAt > this.keyExchangeTtlMs) {
-        await this.recordSessionTerminated(
-          uid,
-          this.currentChatConfig.fingerprint || "",
-          this.currentChatConfig.sessionId || "",
-          "initiator_timeout"
-        );
-        this.currentChatConfig = await StorageManager.updateChatConfig(
-          messenger,
-          uid,
-          {
-            handshakeState: CONSTANTS.HANDSHAKE_STATES.EXPIRED,
-            pendingCandidate: null
-          }
-        );
-        this.renderLockUI();
-        ToastUI.show(CONSTANTS.MESSAGES.HANDSHAKE_EXPIRED_INITIATOR, "warning", 6500);
-      }
+      const config = this.currentChatConfig;
+      if (!config || this.getMode(config) !== "rsa") return;
+
+      const rawOwnSession =
+        config.ownSessionId ||
+        (config.handshakeState === CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK ? config.sessionId : null);
+      if (!rawOwnSession) return;
+      if (getOwnOutstandingSession(config, now, this.keyExchangeTtlMs)) return;
+
+      // درخواست ما بدون پاسخ منقضی شد
+      await this.recordSessionTerminated(uid, "", rawOwnSession, "initiator_timeout");
+      const hasKey = Boolean(config.peerPublicKey && config.peerSigningPublicKey);
+      this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+        ownSessionId: null,
+        ownSessionStartedAt: null,
+        ...(hasKey
+          ? { handshakeState: config.keyChanged ? CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED : CONSTANTS.HANDSHAKE_STATES.ACTIVE }
+          : { handshakeState: CONSTANTS.HANDSHAKE_STATES.EXPIRED, sessionId: null })
+      });
+      this.renderLockUI();
+      ToastUI.show(CONSTANTS.MESSAGES.HANDSHAKE_EXPIRED_INITIATOR, "warning", 6500);
+    } finally {
+      this.expirationCheckInFlight = false;
     }
   }
 
@@ -276,28 +404,22 @@ class ContentController {
     await StorageManager.removePendingPeer(messenger, uid);
     this.pendingPeer = null;
 
-    if (this.currentChatConfig) {
-      if (this.currentChatConfig.peerPublicKey) {
-        this.currentChatConfig = await StorageManager.updateChatConfig(
-          messenger,
-          uid,
-          {
-            handshakeState: CONSTANTS.HANDSHAKE_STATES.ACTIVE,
-            pendingCandidate: null,
-            keyChanged: false
-          }
-        );
-      } else {
-        this.currentChatConfig = await StorageManager.updateChatConfig(
-          messenger,
-          uid,
-          {
-            handshakeState: CONSTANTS.HANDSHAKE_STATES.EXPIRED,
-            pendingCandidate: null,
-            keyChanged: false
-          }
-        );
-      }
+    if (this.currentChatConfig && this.getMode(this.currentChatConfig) === "rsa") {
+      const cfg = this.currentChatConfig;
+      const stillWaiting = Boolean(getOwnOutstandingSession(cfg, Date.now(), this.keyExchangeTtlMs));
+      this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+        handshakeState: cfg.peerPublicKey
+          ? CONSTANTS.HANDSHAKE_STATES.ACTIVE
+          : stillWaiting
+          ? CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK
+          : CONSTANTS.HANDSHAKE_STATES.EXPIRED,
+        pendingCandidate: null,
+        keyChanged: false
+      });
+    } else if (this.currentChatConfig && this.currentChatConfig.pendingCandidate) {
+      this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+        pendingCandidate: null
+      });
     }
 
     LockButtonUI.closeKeyExchangeModal();
@@ -311,6 +433,7 @@ class ContentController {
     return {
       ttlMs: this.keyExchangeTtlMs,
       chatType: this.currentChatType,
+      protectedComposeActive: Boolean(this.frames && this.frames.isComposeActive()),
       onToggle: (newState) => {
         if (!this.currentChatConfig) return;
         this.currentChatConfig.enabled = newState;
@@ -352,6 +475,17 @@ class ContentController {
         );
       },
       onOpenPopup: (tab) => this.openPopupForCurrentChat(tab),
+      onVerify: () => {
+        this.openVerifyDialog().catch((err) => console.warn("[Pardag E2EE] verify dialog failed:", err));
+      },
+      getSafetyNumber: async (candidate) => {
+        if (!candidate || !candidate.peerPublicKey || !candidate.peerSigningPublicKey) return null;
+        const identity = await IdentityManager.getIdentity();
+        return CryptoEngine.computeSafetyNumber(identity, {
+          encryptionPublicKeySpki: candidate.peerPublicKey,
+          signingPublicKeySpki: candidate.peerSigningPublicKey
+        });
+      },
       onRetryHandshake: () => {
         this.startKeyExchangeProcess(true).catch((err) =>
           console.warn("[Pardag E2EE] retry handshake failed:", err)
@@ -361,6 +495,8 @@ class ContentController {
   }
 
   renderLockUI() {
+    // قاب نوشتن باید پیش از دکمه‌ها به‌روز شود تا دکمه‌های داخل کادر بله در حالت محافظت‌شده ساخته نشوند
+    this.updateProtectedCompose();
     const composerEl = this.adapter.getComposerElement();
 
     LockButtonUI.render(
@@ -460,37 +596,66 @@ class ContentController {
     const messenger = this.getMessenger();
     const uid = this.currentChatId;
     const displayName =
+      (this.currentChatConfig && this.currentChatConfig.displayName) ||
       this.adapter.getActiveChatDisplayName() ||
       this.currentChatDisplayName ||
       uid;
     const identity = await IdentityManager.getIdentity();
     const sessionId = CryptoEngine.generateSessionId();
     const now = Date.now();
+    const existing = await StorageManager.getChatConfig(messenger, uid);
+    const keepActiveKey =
+      existing &&
+      this.getMode(existing) === "rsa" &&
+      existing.peerPublicKey &&
+      existing.peerSigningPublicKey &&
+      !existing.keyChanged;
 
-    await StorageManager.removePendingPeer(messenger, uid);
-    this.pendingPeer = null;
+    // درخواست قبلی ما (اگر باز بود) دیگر پاسخی نمی‌پذیرد
+    if (existing?.ownSessionId) {
+      await this.recordSessionTerminated(uid, "", existing.ownSessionId, "superseded");
+    }
+
+    // اگر کلید فعالی داریم، تا رسیدن پاسخ همان کلید برای ارسال پیام استفاده می‌شود
+    const extra = keepActiveKey
+      ? {
+          mode: "rsa",
+          handshakeState: CONSTANTS.HANDSHAKE_STATES.ACTIVE,
+          ownSessionId: sessionId,
+          ownSessionStartedAt: now,
+          announcedFor: identity.fingerprint,
+          lastAnnouncedAt: now
+        }
+      : {
+          mode: "rsa",
+          handshakeState: CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK,
+          sessionId: null,
+          ownSessionId: sessionId,
+          ownSessionStartedAt: now,
+          peerPublicKey: null,
+          peerSigningPublicKey: null,
+          peerEcdhPublicKey: null,
+          peerFingerprint: null,
+          pendingCandidate: null,
+          verified: false,
+          keyChanged: false,
+          announcedFor: identity.fingerprint,
+          lastAnnouncedAt: now
+        };
+
+    if (!keepActiveKey) {
+      await StorageManager.removePendingPeer(messenger, uid);
+      this.pendingPeer = null;
+    }
 
     const config = await StorageManager.saveChatConfig(
       messenger,
       uid,
       displayName,
       undefined,
-      identity.fingerprint,
+      keepActiveKey ? existing.peerFingerprint : "",
       true,
-      {
-        mode: "rsa",
-        handshakeState: CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK,
-        sessionId,
-        peerPublicKey: null,
-        peerSigningPublicKey: null,
-        peerEcdhPublicKey: null,
-        peerFingerprint: null,
-        pendingCandidate: null,
-        verified: false,
-        keyChanged: false,
-        announcedFor: null,
-        lastAnnouncedAt: now
-      }
+      extra
     );
 
     this.currentChatConfig = config;
@@ -568,14 +733,25 @@ class ContentController {
 
       if (existing) {
         if (existing.peerPublicKey) {
+          // رد کردن کلید جدید، کلید قبلی و تأییدشده را دست‌نخورده نگه می‌دارد
           this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
             handshakeState: CONSTANTS.HANDSHAKE_STATES.ACTIVE,
             pendingCandidate: null,
             keyChanged: false
           });
-        } else {
+        } else if (this.getMode(existing) === "rsa" && getOwnOutstandingSession(existing, Date.now(), this.keyExchangeTtlMs)) {
+          this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+            handshakeState: CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK,
+            pendingCandidate: null,
+            keyChanged: false
+          });
+        } else if (this.getMode(existing) === "rsa") {
           await StorageManager.removeChatConfig(messenger, uid);
           this.currentChatConfig = null;
+        } else if (existing.pendingCandidate) {
+          this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+            pendingCandidate: null
+          });
         }
       }
 
@@ -603,7 +779,10 @@ class ContentController {
     this.handshakeInFlight = true;
     try {
       const identity = await IdentityManager.getIdentity();
-      const sessionId = existing?.sessionId || CryptoEngine.generateSessionId();
+      const sessionId =
+        existing?.ownSessionId ||
+        (existing?.handshakeState === CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK ? existing?.sessionId : null) ||
+        CryptoEngine.generateSessionId();
 
       await this.recordSessionTerminated(
         uid,
@@ -628,13 +807,25 @@ class ContentController {
         stepLabel: "پایان دادن به درخواست تبادل کلید..."
       });
 
-      await StorageManager.removePendingPeer(messenger, uid);
-      await StorageManager.removeChatConfig(messenger, uid);
-      this.pendingPeer = null;
-      this.currentChatConfig = null;
+      if (existing && existing.peerPublicKey && existing.peerSigningPublicKey) {
+        // فقط درخواست جدید لغو می‌شود؛ کلید فعال قبلی سر جای خود می‌ماند
+        this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+          ownSessionId: null,
+          ownSessionStartedAt: null,
+          handshakeState: existing.keyChanged
+            ? CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED
+            : CONSTANTS.HANDSHAKE_STATES.ACTIVE
+        });
+      } else {
+        await StorageManager.removePendingPeer(messenger, uid);
+        await StorageManager.removeChatConfig(messenger, uid);
+        this.pendingPeer = null;
+        this.currentChatConfig = null;
+      }
 
       this.publishDraftGuardChats();
       this.renderLockUI();
+      this.updateProtectedCompose();
       ToastUI.show(CONSTANTS.MESSAGES.HANDSHAKE_CANCELED_BY_USER, "info", 5500);
       return true;
     } finally {
@@ -728,10 +919,9 @@ class ContentController {
           peerKeyTimestamp: pending.peerKeyTimestamp || now,
           peerKeyReceivedAt: now,
           pendingCandidate: null,
-          verified: false,
+          verified: Boolean(existing && existing.verified && samePublicKeys(existing, pending)),
           keyChanged: false,
-          announcedFor: identity.fingerprint,
-          lastAnnouncedAt: now
+          announcedFor: identity.fingerprint
         }
       );
 
@@ -743,6 +933,7 @@ class ContentController {
       this.publishDraftGuardChats();
       ToastUI.show(CONSTANTS.MESSAGES.ACK_SENT_ACTIVE, "success");
       this.renderLockUI();
+      this.updateProtectedCompose();
       await this.retryFailedMessages();
       return true;
     } finally {
@@ -766,7 +957,7 @@ class ContentController {
       const identity = await IdentityManager.getIdentity();
       const sessionId =
         customSessionId ||
-        this.currentChatConfig.sessionId ||
+        this.currentChatConfig.ownSessionId ||
         CryptoEngine.generateSessionId();
 
       const keyExchangePayload = await CryptoEngine.formatSignedKeyExchange(
@@ -787,12 +978,14 @@ class ContentController {
 
       if (!sent) return false;
 
+      const hasKey = Boolean(this.currentChatConfig.peerPublicKey && this.currentChatConfig.peerSigningPublicKey);
       const updated = await StorageManager.updateChatConfig(
         this.getMessenger(),
         this.currentChatId,
         {
-          handshakeState: CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK,
-          sessionId,
+          ...(hasKey ? {} : { handshakeState: CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK }),
+          ownSessionId: sessionId,
+          ownSessionStartedAt: now,
           announcedFor: identity.fingerprint,
           lastAnnouncedAt: now
         }
@@ -919,297 +1112,261 @@ class ContentController {
   }
 
   /**
-   * پردازش پیام‌های تبادل کلید در صفحه چت:
-   * - در چت‌های ۱:۱ بله، uid هر طرف شناسه طرف مقابل است؛ بنابراین خطای کاذب KEY_EXCHANGE_CHAT_MISMATCH رخ نمی‌دهد.
-   * - تشخیص خودی یا مخاطب بودن بسته صرفاً از روی اثرانگشت رمزنگاری (fingerprint === identity.fingerprint) انجام می‌شود.
+   * پردازش پیام‌های تبادل کلید در صفحه چت.
+   * تصمیم‌گیری در src/shared/handshake.js انجام می‌شود (قابل آزمایش مستقل)؛ اینجا فقط اثر آن اعمال می‌شود.
    */
   async handleKeyExchange(text, el, options = {}) {
     if (el.dataset.baleEncPreview === "1") {
-      MessageDecorator.renderPreview(
-        el,
-        CONSTANTS.MESSAGES.KEY_EXCHANGE_PREVIEW,
-        text
-      );
+      MessageDecorator.renderPreview(el, CONSTANTS.MESSAGES.KEY_EXCHANGE_PREVIEW, text);
       return;
     }
 
-    const bundle = CryptoEngine.parseKeyExchange(text);
-
-    if (!bundle) {
-      this.renderKeyExchangeNotice(el, CONSTANTS.MESSAGES.KEY_EXCHANGE_INVALID, text);
-      return;
-    }
-
-    let verifiedBundle;
+    let bundle;
     try {
-      verifiedBundle = await CryptoEngine.verifyKeyExchange(bundle);
+      bundle = await CryptoEngine.verifyKeyExchange(text);
     } catch {
       this.renderKeyExchangeNotice(el, CONSTANTS.MESSAGES.KEY_EXCHANGE_INVALID, text);
       return;
     }
 
-    const fingerprint = verifiedBundle.fingerprint;
     const identity = await IdentityManager.getIdentity();
+    const messenger = this.getMessenger();
+    const uid = this.currentChatId;
+    const inPrivateChat = Boolean(uid) && this.currentChatType !== "group";
 
-    // تشخیص قطعی و بدون خطای خودی بودن کلید صرفاً از طریق اثرانگشت کلید هویت
-    const isOwn =
-      fingerprint === identity.fingerprint ||
-      (Array.isArray(identity.history) &&
-        identity.history.some((h) => h && h.fingerprint === fingerprint));
-
-    const isExpiredByTime = CryptoEngine.isKeyExchangeExpired(verifiedBundle, this.keyExchangeTtlMs);
-
-    if (isOwn) {
-      if (isExpiredByTime && verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.SYN) {
-        this.renderKeyExchangeNotice(el, CONSTANTS.MESSAGES.KEY_EXCHANGE_EXPIRED, text);
-        await this.checkPendingHandshakeExpiration();
-        return;
+    const existing = uid ? await StorageManager.getChatConfig(messenger, uid) : null;
+    const pendingPeer = uid ? await StorageManager.getPendingPeer(messenger, uid) : null;
+    const decision = evaluateKeyExchange({
+      bundle,
+      identity,
+      chat: existing,
+      pendingPeer,
+      now: Date.now(),
+      ttlMs: this.keyExchangeTtlMs,
+      superseded: Boolean(options.isSupersededInScan),
+      terminated: (fp, sid) => {
+        if (!uid) return null;
+        if (!this.isSessionTerminated(uid, fp, sid)) return null;
+        return (
+          this.terminatedSessions[`${uid}:${fp}:${sid}`] ||
+          this.terminatedSessions[`${uid}:SESSION:${sid}`] || { reason: "terminated" }
+        );
       }
+    });
 
-      const ownNotice =
-        verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.REJECT
-          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_SENT_REJECT
-          : verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.ACK
-          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_SENT_ACK
-          : verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.SYN
-          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_SENT_SYN
-          : CONSTANTS.MESSAGES.KEY_EXCHANGE_SENT;
-      this.renderKeyExchangeNotice(el, ownNotice, text);
+    this.renderKeyExchangeNotice(el, decision.notice, text);
+    if (decision.action === KX_ACTIONS.OWN) {
+      if (bundle.role === CONSTANTS.HANDSHAKE_ROLES.SYN) await this.checkPendingHandshakeExpiration();
       return;
     }
-
-    if (!this.currentChatId || this.currentChatType !== "private") {
+    if (!inPrivateChat) {
       this.renderKeyExchangeNotice(el, CONSTANTS.MESSAGES.KEY_EXCHANGE_PREVIEW, text);
       return;
     }
 
-    const messenger = this.getMessenger();
-    const uid = this.currentChatId;
-    const existing = await StorageManager.getChatConfig(messenger, uid);
-    const sessionId = verifiedBundle.sessionId || "";
-
-    // ذخیره کلید عمومی تاییدشده از تاریخچه چت در مخزن فقط-خواندنی (برای بازیابی پیام‌های قدیمی پس از نصب مجدد)
-    // بدون اینکه این کلید قدیمی به عنوان کلید فعال فعلی برای ارسال پیام جدید اعمال شود.
-    if (verifiedBundle.role !== CONSTANTS.HANDSHAKE_ROLES.REJECT) {
-      await StorageManager.saveRecoveredPeerKey(messenger, uid, {
-        fingerprint,
-        signingPublicKeySpki: verifiedBundle.signingPublicKeySpki,
-        encryptionPublicKeySpki: verifiedBundle.encryptionPublicKeySpki,
-        ecdhPublicKeySpki: verifiedBundle.ecdhPublicKeySpki || null,
-        timestamp: verifiedBundle.timestamp || 0
-      });
-      this.retryFailedMessages().catch(() => {});
-    }
-
-    const isOlderThanCurrentActiveKey = Boolean(
-      verifiedBundle.timestamp &&
-        existing &&
-        existing.peerKeyTimestamp &&
-        verifiedBundle.timestamp <= existing.peerKeyTimestamp &&
-        existing.handshakeState === CONSTANTS.HANDSHAKE_STATES.ACTIVE &&
-        existing.peerFingerprint === fingerprint
-    );
-
-    if (options.isSupersededInScan || isOlderThanCurrentActiveKey) {
-      this.renderKeyExchangeNotice(
-        el,
-        CONSTANTS.MESSAGES.KEY_EXCHANGE_HISTORICAL,
-        text
-      );
-      return;
-    }
-
-    // اگر ساعت مدنظر (KEY_EXCHANGE_TTL_MS) از زمان ارسال پیام گذشته باشد، به درخواست پایان می‌دهیم
-    if (isExpiredByTime) {
-      this.renderKeyExchangeNotice(
-        el,
-        CONSTANTS.MESSAGES.KEY_EXCHANGE_EXPIRED,
-        text
-      );
-      await this.recordSessionTerminated(uid, fingerprint, sessionId, "expired_on_view");
-
-      const currentPending =
-        (existing && existing.pendingCandidate) ||
-        this.pendingPeer ||
-        (await StorageManager.getPendingPeer(messenger, uid));
-
-      if (
-        currentPending &&
-        (currentPending.sessionId === sessionId ||
-          currentPending.peerFingerprint === fingerprint)
-      ) {
-        await this.expireTargetPendingRequest(currentPending, false);
-      }
-      return;
-    }
-
-    if (this.isSessionTerminated(uid, fingerprint, sessionId)) {
-      const termRecord =
-        this.terminatedSessions[`${uid}:${fingerprint}:${sessionId}`] ||
-        this.terminatedSessions[`${uid}:SESSION:${sessionId}`];
-      const notice =
-        verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.ACK
-          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_ACK
-          : verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.REJECT
-          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_REJECT
-          : termRecord?.reason === "completed"
-          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_SYN
-          : termRecord?.reason?.includes("expired")
-          ? CONSTANTS.MESSAGES.KEY_EXCHANGE_EXPIRED
-          : CONSTANTS.MESSAGES.KEY_EXCHANGE_SENT_REJECT;
-      this.renderKeyExchangeNotice(el, notice, text);
-      return;
-    }
-
-    if (verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.REJECT) {
-      this.renderKeyExchangeNotice(
-        el,
-        CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_REJECT,
-        text
-      );
-
-      const isRejectForUs =
-        !verifiedBundle.ackForFingerprint ||
-        verifiedBundle.ackForFingerprint === identity.fingerprint;
-
-      if (isRejectForUs) {
-        await this.recordSessionTerminated(uid, fingerprint, sessionId, "rejected_by_peer");
-        await StorageManager.removePendingPeer(messenger, uid);
-        this.pendingPeer = null;
-
-        if (
-          existing &&
-          this.getMode(existing) === "rsa" &&
-          existing.handshakeState !== CONSTANTS.HANDSHAKE_STATES.ACTIVE
-        ) {
-          await StorageManager.removeChatConfig(messenger, uid);
-          this.currentChatConfig = null;
-        }
-
-        LockButtonUI.closeKeyExchangeModal();
-        this.publishDraftGuardChats();
-        this.renderLockUI();
-        ToastUI.show(CONSTANTS.MESSAGES.HANDSHAKE_CANCELED_BY_PEER, "error", 7000);
-      }
-      return;
-    }
-
-    const isAckForUs =
-      verifiedBundle.role === CONSTANTS.HANDSHAKE_ROLES.ACK &&
-      (!verifiedBundle.ackForFingerprint ||
-        verifiedBundle.ackForFingerprint === identity.fingerprint);
-
-    if (isAckForUs) {
-      this.renderKeyExchangeNotice(
-        el,
-        CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_ACK,
-        text
-      );
-
-      await this.recordSessionTerminated(uid, fingerprint, sessionId, "completed");
-
-      const displayName =
-        (existing && existing.displayName) ||
-        this.adapter.getActiveChatDisplayName() ||
-        uid;
-
-      this.currentChatConfig = await StorageManager.saveChatConfig(
-        messenger,
-        uid,
-        displayName,
-        undefined,
-        fingerprint,
-        true,
-        {
-          mode: "rsa",
-          handshakeState: CONSTANTS.HANDSHAKE_STATES.ACTIVE,
-          sessionId: sessionId || (existing && existing.sessionId) || null,
-          peerPublicKey: verifiedBundle.encryptionPublicKeySpki,
-          peerSigningPublicKey: verifiedBundle.signingPublicKeySpki,
-          peerEcdhPublicKey: verifiedBundle.ecdhPublicKeySpki || null,
-          peerFingerprint: fingerprint,
-          peerKeyTimestamp: verifiedBundle.timestamp || Date.now(),
-          peerKeyReceivedAt: Date.now(),
-          pendingCandidate: null,
-          keyChanged: false,
-          announcedFor: identity.fingerprint
-        }
-      );
-      await StorageManager.removePendingPeer(messenger, uid);
-      this.pendingPeer = null;
-      this.publishDraftGuardChats();
-      ToastUI.show(CONSTANTS.MESSAGES.KEY_RECEIVED, "success");
-      this.renderLockUI();
-      await this.retryFailedMessages();
-      return;
-    }
-
-    // بسته دریافتی یک درخواست تبادل کلید معتبر (SYN) است -> نمایش پنجره پاپ‌آپ به کاربر هدف
-    this.renderKeyExchangeNotice(
-      el,
-      CONSTANTS.MESSAGES.KEY_EXCHANGE_RECEIVED_SYN,
-      text
-    );
-
+    const fingerprint = bundle.fingerprint;
+    const sessionId = bundle.sessionId || "";
     const candidate = {
       displayName:
-        this.adapter.getActiveChatDisplayName() ||
-        (existing && existing.displayName) ||
-        "",
-      peerPublicKey: verifiedBundle.encryptionPublicKeySpki,
-      peerSigningPublicKey: verifiedBundle.signingPublicKeySpki,
-      peerEcdhPublicKey: verifiedBundle.ecdhPublicKeySpki || null,
+        (existing && existing.displayName) || this.adapter.getActiveChatDisplayName() || "",
+      peerPublicKey: bundle.encryptionPublicKeySpki,
+      peerSigningPublicKey: bundle.signingPublicKeySpki,
+      peerEcdhPublicKey: bundle.ecdhPublicKeySpki || null,
       peerFingerprint: fingerprint,
-      peerKeyTimestamp: verifiedBundle.timestamp || Date.now(),
+      peerKeyTimestamp: bundle.timestamp || Date.now(),
       receivedAt: Date.now(),
       sessionId: sessionId || null,
-      role: verifiedBundle.role || CONSTANTS.HANDSHAKE_ROLES.SYN,
-      ackForFingerprint: verifiedBundle.ackForFingerprint || null
+      role: bundle.role || CONSTANTS.HANDSHAKE_ROLES.SYN
     };
 
-    if (existing && this.getMode(existing) === "rsa") {
-      const sameActiveSession =
-        existing.peerPublicKey === verifiedBundle.encryptionPublicKeySpki &&
-        existing.peerSigningPublicKey === verifiedBundle.signingPublicKeySpki &&
-        existing.peerFingerprint === fingerprint &&
-        existing.sessionId === sessionId &&
-        existing.handshakeState === CONSTANTS.HANDSHAKE_STATES.ACTIVE;
+    // کلید دیده‌شده در تاریخچه همین چت فقط برای خواندن پیام‌های قدیمی و با برچسب «فرستنده تأییدنشده» ذخیره می‌شود
+    const rememberKey = async () => {
+      await StorageManager.saveRecoveredPeerKey(messenger, uid, {
+        fingerprint,
+        signingPublicKeySpki: bundle.signingPublicKeySpki,
+        encryptionPublicKeySpki: bundle.encryptionPublicKeySpki,
+        ecdhPublicKeySpki: bundle.ecdhPublicKeySpki || null,
+        timestamp: bundle.timestamp || 0
+      });
+    };
 
-      if (sameActiveSession) {
+    switch (decision.action) {
+      case KX_ACTIONS.EXPIRED: {
+        await this.recordSessionTerminated(uid, fingerprint, sessionId, "expired_on_view");
+        if (decision.affectsCandidate) {
+          await this.expireTargetPendingRequest(existing?.pendingCandidate || pendingPeer, false);
+        }
         return;
       }
 
-      const isReplacingOldKey = Boolean(existing.peerPublicKey);
-
-      this.currentChatConfig = await StorageManager.updateChatConfig(
-        messenger,
-        uid,
-        {
-          handshakeState: isReplacingOldKey
-            ? CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED
-            : CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL,
-          keyChanged: isReplacingOldKey,
-          verified: false,
-          pendingCandidate: candidate
+      case KX_ACTIONS.REJECT_OUR_REQUEST: {
+        await this.recordSessionTerminated(uid, fingerprint, sessionId, "rejected_by_peer");
+        const hasKey = Boolean(existing && existing.peerPublicKey && existing.peerSigningPublicKey);
+        if (hasKey) {
+          this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+            ownSessionId: null,
+            ownSessionStartedAt: null
+          });
+        } else if (existing && this.getMode(existing) === "rsa") {
+          await StorageManager.removeChatConfig(messenger, uid);
+          this.currentChatConfig = null;
         }
-      );
-      this.pendingPeer = await StorageManager.savePendingPeer(
-        messenger,
-        uid,
-        candidate
-      );
-      this.renderLockUI();
-      this.notifyPendingPeer();
-      return;
-    }
+        LockButtonUI.closeKeyExchangeModal();
+        this.publishDraftGuardChats();
+        this.renderLockUI();
+        this.updateProtectedCompose();
+        ToastUI.show(CONSTANTS.MESSAGES.HANDSHAKE_CANCELED_BY_PEER, "error", 7000);
+        return;
+      }
 
-    this.pendingPeer = await StorageManager.savePendingPeer(
-      messenger,
-      uid,
-      candidate
-    );
-    this.renderLockUI();
-    this.notifyPendingPeer();
+      case KX_ACTIONS.REJECT_THEIR_REQUEST: {
+        await this.recordSessionTerminated(uid, fingerprint, sessionId, "canceled_by_peer");
+        await StorageManager.removePendingPeer(messenger, uid);
+        this.pendingPeer = null;
+        if (existing && existing.pendingCandidate) {
+          this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+            pendingCandidate: null,
+            keyChanged: false,
+            handshakeState: existing.peerPublicKey
+              ? CONSTANTS.HANDSHAKE_STATES.ACTIVE
+              : getOwnOutstandingSession(existing, Date.now(), this.keyExchangeTtlMs)
+              ? CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK
+              : CONSTANTS.HANDSHAKE_STATES.EXPIRED
+          });
+        }
+        LockButtonUI.closeKeyExchangeModal();
+        this.renderLockUI();
+        return;
+      }
+
+      case KX_ACTIONS.ACK_ACCEPT: {
+        await rememberKey();
+        await this.recordSessionTerminated(uid, fingerprint, sessionId, "completed");
+        const displayName =
+          (existing && existing.displayName) || this.adapter.getActiveChatDisplayName() || uid;
+        const sameAsBefore = Boolean(existing && samePublicKeys(existing, bundle));
+
+        if (decision.clearsCandidate && (existing?.pendingCandidate || pendingPeer)) {
+          const cand = existing?.pendingCandidate || pendingPeer;
+          await this.recordSessionTerminated(uid, cand.peerFingerprint || "", cand.sessionId || "", "completed");
+        }
+
+        this.currentChatConfig = await StorageManager.saveChatConfig(
+          messenger,
+          uid,
+          displayName,
+          undefined,
+          fingerprint,
+          true,
+          {
+            mode: "rsa",
+            handshakeState: CONSTANTS.HANDSHAKE_STATES.ACTIVE,
+            sessionId,
+            ownSessionId: null,
+            ownSessionStartedAt: null,
+            peerPublicKey: bundle.encryptionPublicKeySpki,
+            peerSigningPublicKey: bundle.signingPublicKeySpki,
+            peerEcdhPublicKey: bundle.ecdhPublicKeySpki || null,
+            peerFingerprint: fingerprint,
+            peerKeyTimestamp: bundle.timestamp || Date.now(),
+            peerKeyReceivedAt: Date.now(),
+            pendingCandidate: decision.clearsCandidate ? null : existing?.pendingCandidate || null,
+            verified: Boolean(existing && existing.verified && sameAsBefore),
+            keyChanged: false,
+            announcedFor: identity.fingerprint
+          }
+        );
+        if (decision.clearsCandidate) {
+          await StorageManager.removePendingPeer(messenger, uid);
+          this.pendingPeer = null;
+        }
+        this.publishDraftGuardChats();
+        ToastUI.show(
+          decision.keyDiffersFromPrevious
+            ? CONSTANTS.MESSAGES.PEER_KEY_CHANGED_ON_ACK
+            : CONSTANTS.MESSAGES.KEY_RECEIVED,
+          decision.keyDiffersFromPrevious ? "warning" : "success",
+          decision.keyDiffersFromPrevious ? 9000 : 4500
+        );
+        this.renderLockUI();
+        this.updateProtectedCompose();
+        await this.retryFailedMessages();
+        return;
+      }
+
+      case KX_ACTIONS.SYN_SAME_KEY: {
+        // همان کلیدی که قبلاً تأیید شده؛ پاسخ خودکار فقط کلید عمومی ما را دوباره می‌فرستد
+        await this.autoAcknowledgeSameKey(candidate);
+        return;
+      }
+
+      case KX_ACTIONS.SYN_KEY_CHANGED:
+      case KX_ACTIONS.SYN_NEW: {
+        await rememberKey();
+        if (existing && this.getMode(existing) === "rsa") {
+          const isReplacingOldKey = decision.action === KX_ACTIONS.SYN_KEY_CHANGED;
+          this.currentChatConfig = await StorageManager.updateChatConfig(messenger, uid, {
+            handshakeState: isReplacingOldKey
+              ? CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED
+              : CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL,
+            keyChanged: isReplacingOldKey,
+            pendingCandidate: candidate
+          });
+        }
+        this.pendingPeer = await StorageManager.savePendingPeer(messenger, uid, candidate);
+        this.renderLockUI();
+        this.updateProtectedCompose();
+        this.notifyPendingPeer();
+        return;
+      }
+
+      default:
+        // FUTURE / TERMINATED / HISTORICAL / *_IGNORED: فقط اطلاع‌رسانی
+        return;
+    }
+  }
+
+  async autoAcknowledgeSameKey(candidate) {
+    const uid = this.currentChatId;
+    const key = `${uid}:${candidate.sessionId || ""}`;
+    if (!candidate.sessionId || this.autoAckInFlight.has(key)) return;
+    this.autoAckInFlight.add(key);
+    try {
+      // اگر ارسال کنترل دیگری در جریان است، کمی صبر می‌کنیم
+      for (let i = 0; i < 20 && (this.handshakeInFlight || this.isSendingControl || this.isEncryptingAndSending); i++) {
+        await new Promise((r) => setTimeout(r, 250));
+      }
+      if (this.currentChatId !== uid) return;
+
+      this.handshakeInFlight = true;
+      let sent = false;
+      try {
+        const identity = await IdentityManager.getIdentity();
+        const ackPayload = await CryptoEngine.formatSignedKeyExchange(identity, uid, {
+          timestamp: Date.now(),
+          role: CONSTANTS.HANDSHAKE_ROLES.ACK,
+          sessionId: candidate.sessionId,
+          ackForFingerprint: candidate.peerFingerprint
+        });
+        sent = await this.sendControlMessage(ackPayload, {
+          role: CONSTANTS.HANDSHAKE_ROLES.ACK,
+          stepLabel: "پاسخ خودکار به درخواست دوباره مخاطب (همان کلید قبلی)"
+        });
+      } finally {
+        this.handshakeInFlight = false;
+      }
+
+      if (sent) {
+        await this.recordSessionTerminated(uid, candidate.peerFingerprint, candidate.sessionId, "completed");
+        this.currentChatConfig = await StorageManager.updateChatConfig(this.getMessenger(), uid, {
+          sessionId: candidate.sessionId,
+          peerKeyTimestamp: candidate.peerKeyTimestamp
+        });
+        ToastUI.show(CONSTANTS.MESSAGES.SAME_KEY_REQUEST, "info", 5000);
+      }
+    } finally {
+      this.autoAckInFlight.delete(key);
+    }
   }
 
   renderKeyExchangeNotice(el, text, rawPayload = "") {
@@ -1522,11 +1679,13 @@ class ContentController {
     if (!inputEl) return;
 
     this.suppressDraftInput = true;
+    this.programmaticInput = true;
     this.draftInputSuppressedUntil = Date.now() + 120;
     try {
       this.adapter.setInputValue(inputEl, text);
     } finally {
       this.suppressDraftInput = false;
+      this.programmaticInput = false;
     }
   }
 
@@ -2087,6 +2246,12 @@ class ContentController {
 
     const raw = (this.adapter.getInputValue(inputEl) || "").trim();
     const cleanRaw = CONSTANTS.stripFormatting(raw).trim();
+
+    // حالت محافظت‌شده: اگر بله از حالت ویرایش خارج شد (کادر خالی شد)، قاب نوشتن به حالت عادی برمی‌گردد
+    if (this.protectedEditCiphertext && cleanRaw !== this.protectedEditCiphertext) {
+      this.protectedEditCiphertext = null;
+      this.updateProtectedCompose();
+    }
     if (!cleanRaw) return;
 
     if (
@@ -2108,6 +2273,15 @@ class ContentController {
 
     const ciphertext = CONSTANTS.extractCiphertext(cleanRaw);
     if (!ciphertext) return;
+
+    if (this.isProtectedMode() && this.shouldIntercept()) {
+      // ویرایش در قاب محافظت‌شده: متن اصلی هرگز وارد کادر بله نمی‌شود
+      if (this.protectedEditCiphertext !== ciphertext) {
+        this.protectedEditCiphertext = ciphertext;
+        this.updateProtectedCompose();
+      }
+      return;
+    }
 
     this.draftEditModeActive = true;
 
@@ -2183,11 +2357,16 @@ class ContentController {
     }
 
     if (chatKeyExchangeItems.length > 0) {
-      const latestIndex = chatKeyExchangeItems.length - 1;
+      // یک درخواست فقط وقتی «قدیمی» حساب می‌شود که درخواست جدیدتری از همان فرستنده بعد از آن آمده باشد
+      const senders = chatKeyExchangeItems.map(({ rawText }) => {
+        const parsed = CryptoEngine.parseKeyExchange(rawText);
+        return parsed ? parsed.signingPublicKeySpki : null;
+      });
 
       for (let i = 0; i < chatKeyExchangeItems.length; i += 1) {
         const { el, rawText } = chatKeyExchangeItems[i];
-        const isSupersededInScan = i < latestIndex;
+        const isSupersededInScan =
+          Boolean(senders[i]) && senders.slice(i + 1).some((sig) => sig === senders[i]);
 
         if (el.dataset.baleEncKeyProcessed !== rawText || el.dataset.baleEncDecorated !== "1") {
           el.dataset.baleEncKeyProcessed = rawText;
@@ -2246,6 +2425,22 @@ class ContentController {
       },
       true
     );
+
+    for (const type of ["keypress", "keyup"]) {
+      document.addEventListener(
+        type,
+        (e) => {
+          if (!e.isTrusted || e.key !== "Enter" || e.shiftKey) return;
+          const inputEl = this.adapter.getInputElement();
+          if (!inputEl || (inputEl !== e.target && !inputEl.contains(e.target))) return;
+          if (this.isSendingControl || this.isEncryptingAndSending || this.shouldIntercept()) {
+            e.preventDefault();
+            e.stopImmediatePropagation();
+          }
+        },
+        true
+      );
+    }
 
     const mousePreEvents = ["pointerdown", "mousedown", "pointerup", "mouseup"];
     mousePreEvents.forEach((evtName) => {
@@ -2332,17 +2527,190 @@ class ContentController {
     );
   }
 
-  shouldIntercept() {
-    if (this.currentChatType === "channel" || this.currentChatType === "bot" || this.currentChatType === "none") {
-      return false;
+  // ---------------------------------------------------------------------------
+  // اقدامات درخواست‌شده از قاب نوشتن محافظت‌شده
+  // ---------------------------------------------------------------------------
+
+  /**
+   * قرار دادن متن رمزشده (تولیدشده در قاب نوشتن) در کادر پیام بله و ارسال آن.
+   */
+  async sendCiphertextFromFrame(ciphertext, isEdit) {
+    if (this.isEncryptingAndSending || this.isSendingControl) return { ok: false, error: "busy" };
+    const permission = sendPermission(this.currentChatConfig, this.currentChatType);
+    if (!permission.ok) return { ok: false, error: permission.reason };
+
+    const inputEl = this.adapter.getInputElement();
+    if (!inputEl) return { ok: false, error: "no_input" };
+
+    this.isEncryptingAndSending = true;
+    this.programmaticInput = true;
+    try {
+      if (!isEdit) {
+        const current = CONSTANTS.stripFormatting(this.adapter.getInputValue(inputEl) || "").trim();
+        if (current && !CONSTANTS.isExactCiphertext(current)) {
+          // کادر بله نباید متن خام داشته باشد؛ برای اطمینان پاک می‌شود
+          this.setDraftInputValue(inputEl, "");
+        }
+      }
+      this.setDraftInputValue(inputEl, ciphertext);
+      this.programmaticInput = true;
+      await new Promise((r) => setTimeout(r, 90));
+
+      const btn = this.adapter.getSendButtonElement();
+      if (btn && btn.isConnected && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
+        this.adapter.triggerClick(btn);
+        await new Promise((r) => setTimeout(r, 140));
+      }
+      const active = inputEl.isConnected ? inputEl : this.adapter.getInputElement();
+      if (active && CONSTANTS.stripFormatting(this.adapter.getInputValue(active) || "").trim() === ciphertext) {
+        this.adapter.triggerEnter(active);
+        await new Promise((r) => setTimeout(r, 160));
+      }
+      this.lastSendAt = Date.now();
+
+      const after = this.adapter.getInputElement();
+      const remaining = after ? CONSTANTS.stripFormatting(this.adapter.getInputValue(after) || "").trim() : "";
+      if (remaining === ciphertext) {
+        // ارسال انجام نشد؛ متن رمزشده (نه متن خام) در کادر باقی مانده است
+        this.setDraftInputValue(after, "");
+        return { ok: false, error: "send_failed" };
+      }
+
+      if (isEdit) {
+        this.protectedEditCiphertext = null;
+        setTimeout(() => this.updateProtectedCompose(), 50);
+      }
+      return { ok: true };
+    } catch (err) {
+      console.warn("[Pardag E2EE] frame send failed:", err);
+      return { ok: false, error: "send_failed" };
+    } finally {
+      this.programmaticInput = false;
+      this.isEncryptingAndSending = false;
     }
+  }
+
+  cancelProtectedEdit() {
+    const inputEl = this.adapter.getInputElement();
+    this.programmaticInput = true;
+    try {
+      this.adapter.cancelEditMode?.(inputEl);
+      if (inputEl && CONSTANTS.isExactCiphertext(this.adapter.getInputValue(inputEl) || "")) {
+        this.setDraftInputValue(inputEl, "");
+      }
+    } finally {
+      this.programmaticInput = false;
+    }
+    this.protectedEditCiphertext = null;
+    this.lastSendAt = Date.now();
+    this.updateProtectedCompose();
+  }
+
+  /**
+   * پیوست فایل رمزنگاری‌شده (zip) به بله. فقط محتوای رمزشده به صفحه داده می‌شود.
+   * @returns {Promise<string|null>} روش موفق یا null
+   */
+  async attachEncryptedFile(name, bytes) {
+    const file = new File([bytes], name, { type: "application/zip" });
+    const dt = new DataTransfer();
+    dt.items.add(file);
+
+    this.programmaticInput = true;
+    try {
+      const inputs = Array.from(document.querySelectorAll('input[type="file"]')).filter((inp) => {
+        const accept = (inp.getAttribute("accept") || "").toLowerCase();
+        return !accept || accept.includes("*") || accept.includes(".zip") || accept.includes("application");
+      });
+      const fileInput = inputs.find((inp) => !inp.multiple) || inputs[0];
+      if (fileInput) {
+        fileInput.files = dt.files;
+        fileInput.dispatchEvent(new Event("input", { bubbles: true }));
+        fileInput.dispatchEvent(new Event("change", { bubbles: true }));
+        return "input";
+      }
+
+      const target = this.adapter.getInputElement() || this.adapter.getComposerElement();
+      if (target) {
+        const paste = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+        target.dispatchEvent(paste);
+        if (paste.defaultPrevented) return "paste";
+
+        const dropTarget = target.closest?.("main, [role='main'], section") || target;
+        for (const type of ["dragenter", "dragover"]) {
+          dropTarget.dispatchEvent(new DragEvent(type, { dataTransfer: dt, bubbles: true, cancelable: true }));
+        }
+        const drop = new DragEvent("drop", { dataTransfer: dt, bubbles: true, cancelable: true });
+        dropTarget.dispatchEvent(drop);
+        if (drop.defaultPrevented) return "drop";
+      }
+      return null;
+    } catch (err) {
+      console.warn("[Pardag E2EE] attach failed:", err);
+      return null;
+    } finally {
+      this.programmaticInput = false;
+    }
+  }
+
+  async handleComposeAction(action) {
+    switch (action) {
+      case "start_handshake":
+        return { ok: await this.startKeyExchangeProcess(true).catch(() => false) };
+      case "retry_handshake":
+        return { ok: await this.startKeyExchangeProcess(true).catch(() => false) };
+      case "cancel_handshake":
+        return { ok: await this.cancelOwnHandshake().catch(() => false) };
+      case "review_request":
+        LockButtonUI.renderKeyExchangeModal(
+          this.currentChatId,
+          this.currentChatConfig,
+          this.pendingPeer,
+          this.adapter,
+          this.getUiCallbacks()
+        );
+        return { ok: true };
+      case "verify":
+        await this.openVerifyDialog();
+        return { ok: true };
+      case "open_settings":
+        this.openPopupForCurrentChat("add-chat");
+        return { ok: true };
+      default:
+        return { ok: false, error: "unknown_action" };
+    }
+  }
+
+  async openVerifyDialog() {
+    const config = this.currentChatConfig;
+    if (!config || !config.peerPublicKey || !config.peerSigningPublicKey) return;
+    const identity = await IdentityManager.getIdentity();
+    const safetyNumber = await CryptoEngine.computeSafetyNumber(identity, {
+      encryptionPublicKeySpki: config.peerPublicKey,
+      signingPublicKeySpki: config.peerSigningPublicKey
+    });
+    LockButtonUI.renderVerifyDialog({
+      displayName: config.displayName || this.currentChatDisplayName || this.currentChatId,
+      safetyNumber,
+      verified: Boolean(config.verified),
+      onConfirm: async () => {
+        this.currentChatConfig = await StorageManager.updateChatConfig(this.getMessenger(), this.currentChatId, {
+          verified: true
+        });
+        this.renderLockUI();
+        ToastUI.show("کد امنیتی تأیید شد.", "success");
+      }
+    });
+  }
+
+  /**
+   * «بسته‌شدن ایمن»: اگر برای این چت رمزنگاری فعال است، ارسال همیشه رهگیری می‌شود؛
+   * حتی اگر نوع گفتگو هنوز تشخیص داده نشده باشد. در هر وضعیت نامشخص، پیام خام ارسال نمی‌شود.
+   */
+  shouldIntercept() {
+    if (!this.currentChatId) return false;
     const config = this.currentChatConfig;
     if (!config || config.enabled === false) return false;
-
-    const mode = this.getMode(config);
-    if (mode === "password") return Boolean(config.password);
-    if (mode === "rsa") return this.currentChatType === "private";
-    return false;
+    return true;
   }
 
   async handleSendTrigger(inputEl, rawText, clickedTarget) {
@@ -2361,34 +2729,11 @@ class ContentController {
 
     if (mode === "rsa") {
       await this.checkPendingHandshakeExpiration();
-      const hsState = this.currentChatConfig?.handshakeState;
-
-      if (hsState === CONSTANTS.HANDSHAKE_STATES.EXPIRED) {
-        ToastUI.show(CONSTANTS.MESSAGES.SEND_BLOCKED_EXPIRED, "warning", 7000);
-        return;
-      }
-      if (
-        hsState === CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED ||
-        this.currentChatConfig?.keyChanged
-      ) {
-        ToastUI.show(CONSTANTS.MESSAGES.SEND_BLOCKED_KEY_CHANGED, "warning", 7000);
-        return;
-      }
-      if (hsState === CONSTANTS.HANDSHAKE_STATES.PENDING_APPROVAL) {
-        ToastUI.show(
-          CONSTANTS.MESSAGES.SEND_BLOCKED_PENDING_APPROVAL,
-          "warning",
-          7000
-        );
-        return;
-      }
-      if (
-        !this.currentChatConfig?.peerPublicKey ||
-        (hsState && hsState !== CONSTANTS.HANDSHAKE_STATES.ACTIVE)
-      ) {
-        ToastUI.show(CONSTANTS.MESSAGES.SEND_BLOCKED_NO_PEER, "warning", 7000);
-        return;
-      }
+    }
+    const permission = sendPermission(this.currentChatConfig, this.currentChatType);
+    if (!permission.ok) {
+      ToastUI.show(sendBlockedMessage(permission.reason), "warning", 7000);
+      return;
     }
 
     try {
@@ -2491,6 +2836,16 @@ class ContentController {
         IdentityManager.clearCache();
       }
 
+      if (changes[CONSTANTS.STORAGE_KEYS.KEY_EXCHANGE_TTL_MINUTES]) {
+        StorageManager.getKeyExchangeTtlMs()
+          .then((ms) => { this.keyExchangeTtlMs = ms; })
+          .catch(() => {});
+      }
+
+      if (changes[CONSTANTS.STORAGE_KEYS.SETTINGS]) {
+        this.applySettings({ ...CONSTANTS.DEFAULT_SETTINGS, ...(changes[CONSTANTS.STORAGE_KEYS.SETTINGS].newValue || {}) });
+      }
+
       if (changes[CONSTANTS.STORAGE_KEYS.RECOVERED_PEER_KEYS]) {
         this.retryFailedMessages().catch(() => {});
       }
@@ -2526,8 +2881,37 @@ class ContentController {
     });
   }
 
+  /** اعمال تغییر تنظیمات (مثلاً روشن/خاموش کردن حالت محافظت‌شده) بدون نیاز به بارگذاری مجدد صفحه. */
+  applySettings(next) {
+    const prevProtected = this.isProtectedMode();
+    this.settings = next;
+    if (prevProtected === this.isProtectedMode()) return;
+
+    MessageDecorator.configure({ protectedMode: this.isProtectedMode() });
+    MessageDecorator.clearCache();
+    for (const el of document.querySelectorAll('[data-bale-enc-decorated="1"], [data-bale-enc-processed]')) {
+      MessageDecorator.unmountUI(el);
+    }
+    this.protectedEditCiphertext = null;
+    this.updateProtectedCompose();
+    this.renderLockUI?.();
+    this.scanAllMessages();
+  }
+
   setupMessageListener() {
     chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+      if (request && request.type === "pardag-frame") {
+        if (!this.frames) {
+          sendResponse({ ok: false, error: "not_ready" });
+          return true;
+        }
+        this.frames
+          .handleFrameRequest(request)
+          .then((res) => sendResponse(res))
+          .catch((err) => sendResponse({ ok: false, error: String(err?.message || err) }));
+        return true;
+      }
+
       if (request.action === "get_chat_info") {
         const activeUid = this.adapter.isNonChatView?.()
           ? null

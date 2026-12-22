@@ -51,6 +51,14 @@ export class LockButtonUI {
       );
     }
 
+    if (callbacks.protectedComposeActive) {
+      // در حالت محافظت‌شده، قاب نوشتن افزونه نوار وضعیت و دکمه‌های خودش را دارد
+      for (const id of [this.SETTINGS_BUTTON_ID, this.CONSENT_PROMPT_ID, this.COMPOSER_LOCK_ID]) {
+        document.getElementById(id)?.remove();
+      }
+      return;
+    }
+
     if (composerEl) {
       const settingsBtn = this.ensureSettingsBtn(composerEl);
       this.updateSettingsBtn(
@@ -208,15 +216,18 @@ export class LockButtonUI {
       return;
     }
 
-    btn.className = chatConfig.verified ? "bale-enc-lock-btn verified" : "bale-enc-lock-btn active";
+    btn.className = chatConfig.verified ? "bale-enc-lock-btn verified" : "bale-enc-lock-btn active unverified";
     btn.innerHTML = chatConfig.verified
       ? `<span>🔒 چت رمزنگاری و تأیید شده است</span>`
-      : `<span>🔒 چت رمزنگاری شده است</span>`;
-    btn.title = "برای مدیریت تنظیمات و کد امنیتی کلیک کنید.";
+      : `<span>🔒 رمزنگاری فعال</span> <small>هویت تأیید نشده</small>`;
+    btn.title = chatConfig.verified
+      ? "برای مشاهده دوباره کد امنیتی کلیک کنید."
+      : "کلیک کنید تا کد امنیتی را با مخاطب مقایسه و تأیید کنید.";
     btn.onclick = (e) => {
       e.preventDefault();
       e.stopPropagation();
-      callbacks.onOpenPopup?.("chats-list");
+      if (callbacks.onVerify) callbacks.onVerify();
+      else callbacks.onOpenPopup?.("chats-list");
     };
   }
 
@@ -355,9 +366,39 @@ export class LockButtonUI {
       "display:flex; align-items:center; justify-content:space-between; gap:8px; padding-top:6px; border-top:1px dashed #cbd5e1; color:#b45309;";
     timerRow.innerHTML = `<span>مهلت پاسخ‌گویی تا پایان خودکار درخواست:</span> <strong class="bale-enc-modal-timer-val" style="color:#d97706; font-family:monospace; font-size:13px;">${this.formatRemainingTime(remainingMs)}</strong>`;
 
+    const safetyRow = document.createElement("div");
+    safetyRow.className = "bale-enc-modal-meta-row safety";
+    safetyRow.style.cssText = "display:flex; flex-direction:column; gap:4px; color:#475569;";
+    safetyRow.innerHTML = `<span>کد امنیتی (با مخاطب از راه دیگری مقایسه کنید):</span> <code class="bale-enc-safety-val" dir="ltr" style="background:#f1f5f9; color:#0f172a; padding:4px 6px; border-radius:6px; font-family:monospace; font-weight:700; letter-spacing:1px; text-align:center;">…</code>`;
+    if (callbacks.getSafetyNumber) {
+      Promise.resolve(callbacks.getSafetyNumber(candidate))
+        .then((sn) => {
+          const el = safetyRow.querySelector(".bale-enc-safety-val");
+          if (el) el.textContent = sn ? this.formatSafetyNumber(sn) : "---";
+        })
+        .catch(() => {});
+    } else {
+      safetyRow.style.display = "none";
+    }
+
     metaBox.appendChild(userRow);
     metaBox.appendChild(fpRow);
+    metaBox.appendChild(safetyRow);
     metaBox.appendChild(timerRow);
+
+    const keyChangedNow = Boolean(
+      chatConfig && chatConfig.peerPublicKey &&
+      (hsState === CONSTANTS.HANDSHAKE_STATES.KEY_CHANGED || chatConfig.keyChanged)
+    );
+    if (keyChangedNow) {
+      const warn = document.createElement("p");
+      warn.className = "bale-enc-modal-warning";
+      warn.textContent =
+        "⚠️ کلید این مخاطب با کلیدی که قبلاً تأیید کرده بودید فرق دارد. اگر مخاطب نصب مجدد یا دستگاه جدید را تأیید نکرده، رد کنید. با رد کردن، کلید قبلی حفظ می‌شود.";
+      warn.style.cssText =
+        "font-size:12px; line-height:1.7; color:#b91c1c; background:#fef2f2; border:1px solid #fecaca; border-radius:8px; padding:8px 10px; margin:0;";
+      body.appendChild(warn);
+    }
 
     const noteEl = document.createElement("p");
     noteEl.className = "bale-enc-modal-note";
@@ -424,6 +465,77 @@ export class LockButtonUI {
         valEl.textContent = this.formatRemainingTime(rem);
       }
     }, 1000);
+  }
+
+  static formatSafetyNumber(sn) {
+    const clean = String(sn || "").replace(/[^0-9a-fA-F]/g, "").toUpperCase();
+    return clean.match(/.{1,4}/g)?.join(" ") || "";
+  }
+
+  /**
+   * پنجره مقایسه کد امنیتی داخل صفحه بله.
+   */
+  static renderVerifyDialog({ displayName, safetyNumber, verified, onConfirm }) {
+    this.closeKeyExchangeModal();
+    const backdrop = document.createElement("div");
+    backdrop.id = this.MODAL_BACKDROP_ID;
+    backdrop.dataset.baleEncUi = "1";
+    backdrop.style.cssText =
+      "position:fixed !important; inset:0 !important; background:rgba(15,23,42,0.62) !important; " +
+      "display:flex !important; align-items:center !important; justify-content:center !important; " +
+      "z-index:2147483647 !important; padding:16px !important; direction:rtl !important;";
+
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    modal.setAttribute("aria-modal", "true");
+    modal.style.cssText =
+      "width:min(420px,100%) !important; background:#fff !important; border-radius:16px !important; padding:20px !important; " +
+      "font-family:'Vazirmatn','Vazir',system-ui,sans-serif !important; color:#0f172a !important; text-align:right !important;";
+
+    const title = document.createElement("h3");
+    title.textContent = "🛡️ تأیید هویت مخاطب";
+    title.style.cssText = "font-size:15px; font-weight:800; margin:0 0 10px; color:#1e3a8a;";
+
+    const p = document.createElement("p");
+    p.textContent = `این کد را حضوری یا از راه مطمئن دیگری (تماس صوتی، پیام‌رسان دیگر) با «${displayName}» مقایسه کنید. اگر هر دو طرف همین کد را می‌بینند، هیچ‌کس بین شما کلید جعلی قرار نداده است.`;
+    p.style.cssText = "font-size:12.5px; line-height:1.8; margin:0 0 10px; color:#334155;";
+
+    const code = document.createElement("code");
+    code.dir = "ltr";
+    code.textContent = this.formatSafetyNumber(safetyNumber);
+    code.style.cssText =
+      "display:block; text-align:center; font-family:monospace; font-size:16px; font-weight:800; letter-spacing:2px; " +
+      "background:#f1f5f9; border-radius:10px; padding:12px; margin-bottom:14px; word-spacing:6px;";
+
+    const actions = document.createElement("div");
+    actions.style.cssText = "display:flex; gap:10px;";
+    const ok = document.createElement("button");
+    ok.type = "button";
+    ok.textContent = verified ? "✅ قبلاً تأیید شده" : "✅ کدها یکسان است، تأیید";
+    ok.disabled = Boolean(verified);
+    ok.style.cssText =
+      "flex:1; padding:10px; border-radius:10px; font-weight:700; cursor:pointer; background:#10b981; color:#fff; border:1px solid #059669;";
+    ok.onclick = (e) => {
+      e.preventDefault();
+      this.closeKeyExchangeModal();
+      onConfirm?.();
+    };
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "بستن";
+    close.style.cssText =
+      "flex:1; padding:10px; border-radius:10px; font-weight:700; cursor:pointer; background:#f8fafc; color:#334155; border:1px solid #cbd5e1;";
+    close.onclick = (e) => {
+      e.preventDefault();
+      this.closeKeyExchangeModal();
+    };
+    actions.append(ok, close);
+    modal.append(title, p, code, actions);
+    backdrop.appendChild(modal);
+    backdrop.addEventListener("click", (e) => {
+      if (e.target === backdrop) this.closeKeyExchangeModal();
+    });
+    document.body.appendChild(backdrop);
   }
 
   static closeKeyExchangeModal() {

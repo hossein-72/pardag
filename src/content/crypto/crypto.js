@@ -12,12 +12,38 @@ export class CryptoEngine {
   // ---------------------------------------------------------------------------
 
   static bufferToBase64(buffer) {
-    const bytes = new Uint8Array(buffer);
+    const bytes = buffer instanceof Uint8Array ? buffer : new Uint8Array(buffer);
     let binary = '';
-    for (let i = 0; i < bytes.byteLength; i++) {
-      binary += String.fromCharCode(bytes[i]);
+    const chunkSize = 0x8000;
+    for (let i = 0; i < bytes.byteLength; i += chunkSize) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunkSize));
     }
     return btoa(binary);
+  }
+
+  static randomBytes(length) {
+    return crypto.getRandomValues(new Uint8Array(length));
+  }
+
+  /**
+   * مشتق‌سازی کلید AES-256-GCM از رمز عبور با نمک تصادفی (بدون کش).
+   * برای فایل پشتیبان و فایل‌های رمزنگاری‌شده استفاده می‌شود تا پیش‌محاسبه روی نمک ثابت ممکن نباشد.
+   */
+  static async deriveKeyWithSalt(password, saltBytes, iterations = CONSTANTS.PBKDF2_ITERATIONS) {
+    const baseKey = await crypto.subtle.importKey(
+      "raw",
+      this.encoder.encode(password),
+      "PBKDF2",
+      false,
+      ["deriveKey"]
+    );
+    return crypto.subtle.deriveKey(
+      { name: "PBKDF2", salt: saltBytes, iterations, hash: "SHA-256" },
+      baseKey,
+      { name: "AES-GCM", length: CONSTANTS.KEY_LENGTH },
+      false,
+      ["encrypt", "decrypt"]
+    );
   }
 
   static base64ToBuffer(base64) {
@@ -547,6 +573,7 @@ export class CryptoEngine {
 
   // ---------------------------------------------------------------------------
   // پیام هیبریدی فشرده مبتنی بر ECDH P-256 + HKDF-SHA256 + AES-GCM (PARDAG3)
+  // فقط خواندنی: نسخه‌های فعلی پیام PARDAG3 نمی‌فرستند؛ این بخش برای خواندن پیام‌های قدیمی حفظ شده است.
   // ---------------------------------------------------------------------------
 
   static async deriveEcdhAesKey(ownEcdhPrivateKeyJwk, peerEcdhPublicKeySpki, saltBytes, infoStr = "bale-e2ee-ecdh-v1") {
@@ -579,65 +606,6 @@ export class CryptoEngine {
       false,
       ["encrypt", "decrypt"]
     );
-  }
-
-  static async encryptEcdh(plaintext, options) {
-    const {
-      peerEcdhPublicKeySpki,
-      ownEcdhPrivateKeyJwk,
-      ownSigningPrivateKeyJwk,
-      senderFingerprint
-    } = options || {};
-
-    if (!peerEcdhPublicKeySpki) throw new Error("Missing peer ECDH public key");
-    if (!ownEcdhPrivateKeyJwk || !ownSigningPrivateKeyJwk) {
-      throw new Error("Missing own ECDH/signing identity");
-    }
-
-    const iv = crypto.getRandomValues(new Uint8Array(CONSTANTS.IV_LENGTH));
-    const kid = String(senderFingerprint || "").trim().slice(0, 16);
-    const kidBytes = this.encoder.encode(kid);
-
-    const aesKey = await this.deriveEcdhAesKey(
-      ownEcdhPrivateKeyJwk,
-      peerEcdhPublicKeySpki,
-      iv,
-      `bale-e2ee-ecdh-v1:${kid}`
-    );
-
-    const cipherBuffer = await crypto.subtle.encrypt(
-      { name: "AES-GCM", iv, tagLength: 128 },
-      aesKey,
-      this.encoder.encode(plaintext)
-    );
-    const ciphertext = new Uint8Array(cipherBuffer);
-
-    const meta = this.concatBytes(
-      new Uint8Array([1]),
-      new Uint8Array([kidBytes.length]),
-      kidBytes,
-      new Uint8Array([iv.length]),
-      iv
-    );
-
-    const signedData = this.concatBytes(meta, ciphertext);
-    const signingKey = await this.importEcdsaPrivateKey(ownSigningPrivateKeyJwk);
-    const signature = new Uint8Array(
-      await crypto.subtle.sign(
-        { name: "ECDSA", hash: CONSTANTS.RSA_HASH },
-        signingKey,
-        signedData
-      )
-    );
-
-    const payload = this.concatBytes(
-      meta,
-      this.u16Bytes(signature.length),
-      signature,
-      ciphertext
-    );
-
-    return CONSTANTS.PREFIXES.ECDH + this.bufferToBase64(payload);
   }
 
   static unpackEcdh(base64Data) {
@@ -786,8 +754,19 @@ export class CryptoEngine {
   }
 
   /**
-   * بررسی می‌کند آیا از زمان ارسال بسته تبادل کلید بیش از بازه مجاز (KEY_EXCHANGE_TTL_MS) گذشته است یا خیر.
-   * اگر ساعت سیستم فرستنده کمی جلوتر از گیرنده باشد (elapsed < 0 تا سقف ۱ ساعت اختلاف ساعت)، منقضی محسوب نمی‌شود.
+   * آیا زمان بسته تبادل کلید بیش از حد مجاز (MAX_CLOCK_SKEW_MS) در آینده است؟
+   */
+  static isKeyExchangeFromFuture(bundle, now = Date.now()) {
+    const ts = Number(bundle?.timestamp);
+    if (!Number.isFinite(ts) || ts <= 0) return false;
+    return ts - now > CONSTANTS.MAX_CLOCK_SKEW_MS;
+  }
+
+  /**
+   * بررسی می‌کند آیا از زمان ارسال بسته تبادل کلید بیش از بازه مجاز گذشته است یا خیر.
+   * اگر ساعت فرستنده کمی جلوتر از گیرنده باشد (تا سقف MAX_CLOCK_SKEW_MS)، منقضی محسوب نمی‌شود؛
+   * اما بسته‌ای که زمانش بیش از این مقدار در آینده باشد نامعتبر (منقضی) در نظر گرفته می‌شود
+   * تا درخواستی با زمان جعلی آینده هرگز «همیشه تازه» نماند.
    */
   static isKeyExchangeExpired(
     bundle,
@@ -795,10 +774,12 @@ export class CryptoEngine {
     now = Date.now()
   ) {
     if (!bundle) return true;
-    if (!Number.isFinite(bundle.timestamp) || bundle.timestamp <= 0) {
+    const ts = Number(bundle.timestamp);
+    if (!Number.isFinite(ts) || ts <= 0) {
       return true;
     }
-    const elapsed = now - bundle.timestamp;
+    if (this.isKeyExchangeFromFuture({ timestamp: ts }, now)) return true;
+    const elapsed = now - ts;
     if (elapsed > ttlMs) return true;
     return false;
   }
@@ -982,6 +963,7 @@ export class CryptoEngine {
       ...bundle,
       fingerprint,
       isExpired,
+      isFromFuture: this.isKeyExchangeFromFuture(bundle, options.now ?? Date.now()),
       signatureVerified: Boolean(bundle.signature && bundle.signedPayload)
     };
   }
