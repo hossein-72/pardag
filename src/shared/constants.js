@@ -29,8 +29,11 @@ export const CONSTANTS = {
   KEY_EXCHANGE_VERSION: 1,
   SIGNED_KEY_EXCHANGE_VERSION: 2,
 
-  // مهلت زمانی اعتبار درخواست تبادل کلید (۱۰ دقیقه)
-  KEY_EXCHANGE_TTL_MS: 10 * 60 * 1000,
+  // مهلت پیش‌فرض اعتبار درخواست تبادل کلید (۲۴ ساعت). کاربر می‌تواند آن را در پاپ‌آپ تغییر دهد.
+  // چون پاسخ‌ها (ACK/REJECT) به شناسه نشست درخواست گره خورده‌اند، مهلت طولانی‌تر امن است.
+  KEY_EXCHANGE_TTL_MS: 24 * 60 * 60 * 1000,
+  KEY_EXCHANGE_TTL_OPTIONS_MINUTES: [10, 60, 24 * 60, 7 * 24 * 60],
+  // بیشترین اختلاف ساعت پذیرفتنی بین دو دستگاه؛ بسته‌ای که زمانش بیش از این در آینده باشد رد می‌شود.
   MAX_CLOCK_SKEW_MS: 60 * 60 * 1000,
 
   HANDSHAKE_STATES: {
@@ -63,9 +66,37 @@ export const CONSTANTS = {
     RECOVERED_PEER_KEYS: "recoveredPeerKeys",
     TERMINATED_SESSIONS: "terminatedKeySessions",
     KEY_EXCHANGE_TTL_MINUTES: "keyExchangeTtlMinutes",
+    SETTINGS: "pardagSettings",
     DRAFT_PREFIX: "pardagEncDraft:",
-    DRAFT_INDEX: "pardagEncDraftIndex"
+    DRAFT_INDEX: "pardagEncDraftIndex",
+    COMPOSE_DRAFT_PREFIX: "pardagComposeDraft:",
+    FILE_DECRYPT_QUEUE: "pardagFileDecryptQueue",
+    UPDATE_NOTICE: "pardagUpdateNotice"
   },
+
+  DEFAULT_SETTINGS: {
+    // حالت محافظت‌شده: نوشتن و خواندن پیام‌ها در قاب‌های متعلق به افزونه تا متن خام وارد صفحه بله نشود.
+    protectedMode: true,
+    // رمزگشایی خودکار فایل‌های رمزنگاری‌شده پردگ پس از دانلود
+    autoDecryptDownloads: true
+  },
+
+  // فایل‌های رمزنگاری‌شده: محتوای فایل و نام اصلی آن داخل یک بسته امضاشده رمز می‌شود و در یک فایل zip قرار می‌گیرد
+  // تا پیام‌رسان آن را به‌عنوان «فایل» بدون فشرده‌سازی مجدد ارسال کند.
+  FILES: {
+    MAGIC: "PDGF",
+    VERSION: 1,
+    INNER_NAME: "pardag-encrypted.pdgf",
+    README_NAME: "README-PARDAG.txt",
+    NAME_PREFIX: "pardag-",
+    NAME_REGEX: /^pardag-[0-9a-f]{12}(?:\s*\(\d+\))?\.zip$/i,
+    TEXT_REGEX: /pardag-[0-9a-f]{12}(?:\s*\(\d+\))?\.zip/i,
+    MAX_BYTES: 200 * 1024 * 1024,
+    PBKDF2_ITERATIONS: 600000
+  },
+
+  RELEASES_URL: "https://github.com/hossein-72/pardag/releases",
+  CHANGELOG_URL: "https://github.com/hossein-72/pardag/blob/main/CHANGELOG.md",
 
   MESSAGES: {
     DECRYPTED_BADGE: "🔒 پیام رمزنگاری‌شده",
@@ -77,6 +108,10 @@ export const CONSTANTS = {
       "متن شما با پیشوند رزروشده رمزنگاری شروع می‌شود. برای جلوگیری از تداخل، پیام ارسال نشد.",
     INVALID_SIGNATURE: "🔒 پیام رمزنگاری‌شده (امضای دیجیتال نامعتبر است)",
     UNKNOWN_SENDER: "🔒 پیام رمزنگاری‌شده (کلید فرستنده شناخته نشده است)",
+    UNCONFIRMED_SENDER_BADGE: "⚠️ رمزنگاری‌شده — فرستنده تأییدنشده",
+    UNCONFIRMED_SENDER_HINT:
+      "این پیام با کلیدی امضا شده که در این چت دیده شده ولی هرگز توسط شما تأیید نشده است.",
+    OWN_MESSAGE_BADGE: "🔒 پیام رمزنگاری‌شده (ارسالی شما)",
     KEEP_KEY_MSG_WARN:
       "⚠️ این پیام را به هیچ وجه پاک نکنید تا چت قابل بازیابی باشد",
     KEY_EXCHANGE_SENT:
@@ -101,12 +136,22 @@ export const CONSTANTS = {
       "🕓 کلید قدیمی چت (پاک نشود)",
     KEY_EXCHANGE_PREVIEW: "🔑 پیام تبادل کلید (پاک نشود)",
     KEY_EXCHANGE_INVALID: "⚠️ پیام تبادل کلید نامعتبر است",
+    KEY_EXCHANGE_FUTURE:
+      "⚠️ زمان این پیام تبادل کلید بیش از حد در آینده است و پذیرفته نشد",
+    KEY_EXCHANGE_STRAY_ACK:
+      "⚠️ پاسخ تبادل کلید بدون درخواست فعال از طرف شما (نادیده گرفته شد)",
+    KEY_EXCHANGE_STRAY_REJECT:
+      "ℹ️ پیام پایان تبادل کلید مربوط به درخواست دیگری است (نادیده گرفته شد)",
     KEY_EXCHANGE_CHAT_MISMATCH: "⚠️ پیام تبادل کلید متعلق به این چت نیست",
     WAITING_PEER_KEY: "درخواست تبادل کلید ارسال شد — منتظر تایید کاربر هدف در بازه زمانی مجاز...",
     PENDING_APPROVAL_PROMPT:
       "این کاربر قصد تبادل کلید با شما را دارد. آیا می‌خواهید کلید خود را به اشتراک بگذارید؟",
     KEY_CHANGED:
       "درخواست تبادل کلید جدیدی از مخاطب دریافت شده است. برای جایگزینی کلید قبلی آن را تایید کنید.",
+    SAME_KEY_REQUEST:
+      "مخاطب دوباره درخواست تبادل کلید فرستاده است؛ کلید او همان کلید قبلی است.",
+    PEER_KEY_CHANGED_ON_ACK:
+      "کلید مخاطب با کلید قبلی او فرق دارد. لطفاً کد امنیتی را دوباره با مخاطب مقایسه کنید.",
     SEND_BLOCKED_NO_PEER:
       "فرایند تبادل کلید هنوز تکمیل نشده است (منتظر تایید مخاطب). پیام خام ارسال نشد.",
     SEND_BLOCKED_PENDING_APPROVAL:
@@ -130,6 +175,8 @@ export const CONSTANTS = {
     DRAFT_RESTORED: "پیش‌نویس محلی این چت بازیابی شد.",
     DRAFT_TOO_LARGE:
       "پیش‌نویس بسیار بزرگ است و در حافظه محلی ذخیره نشد.",
+    SEND_BLOCKED_WRONG_CHAT_TYPE:
+      "رمزنگاری با تبادل کلید فقط در چت خصوصی کار می‌کند. پیام خام ارسال نشد.",
     TOAST_TITLE: "رمزنگاری پردگ"
   },
 

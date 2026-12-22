@@ -1,0 +1,61 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<title>Peer - بله</title>
+<style>
+  body { margin:0; font-family: sans-serif; height:100vh; display:flex; flex-direction:column; }
+  .chat-header { height:56px; display:flex; align-items:center; padding:0 16px; border-bottom:1px solid #ddd; }
+  #messages { flex:1; overflow:auto; padding:12px; display:flex; flex-direction:column; gap:8px; }
+  .message { max-width:70%; padding:8px 12px; border-radius:12px; }
+  .message-out { align-self:flex-start; background:#dcfce7; }
+  .message-in { align-self:flex-end; background:#f1f5f9; }
+  .composer { display:flex; align-items:center; gap:8px; padding:8px 12px; border-top:1px solid #ddd; }
+  #editable-message-text { flex:1; min-height:40px; border:1px solid #ccc; border-radius:10px; padding:8px; }
+</style>
+</head>
+<body>
+  <header class="chat-header"><h2 class="peer-name">__PEER__</h2></header>
+  <div id="messages" role="list"></div>
+  <div class="composer">
+    <input type="file" id="attach" style="display:none">
+    <div contenteditable="true" role="textbox" id="editable-message-text"></div>
+    <button type="button" aria-label="ارسال" class="send-btn">➤</button>
+  </div>
+<script>
+  window.__outbox = [];
+  window.__files = [];
+  window.__typed = [];
+  const input = document.getElementById("editable-message-text");
+  const send = () => {
+    const text = input.innerText.replace(/\u00A0/g, " ").trim();
+    if (!text) return;
+    window.__outbox.push(text);
+    input.textContent = "";
+  };
+  document.querySelector(".send-btn").addEventListener("click", send);
+  input.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); send(); }
+  });
+  // «اسکریپت سایت»: هر چیزی را که در کادر بله تایپ شود ثبت می‌کند
+  input.addEventListener("input", () => window.__typed.push(input.innerText));
+  document.getElementById("attach").addEventListener("change", async (e) => {
+    for (const f of e.target.files) {
+      const buf = new Uint8Array(await f.arrayBuffer());
+      let bin = ""; for (const b of buf) bin += String.fromCharCode(b);
+      window.__files.push({ name: f.name, b64: btoa(bin) });
+    }
+  });
+  window.__addMessage = (text, out) => {
+    const el = document.createElement("div");
+    el.className = "message " + (out ? "message-out" : "message-in");
+    el.setAttribute("data-out", out ? "true" : "false");
+    const span = document.createElement("span");
+    span.className = "text";
+    span.textContent = text;
+    el.appendChild(span);
+    document.getElementById("messages").appendChild(el);
+  };
+</script>
+</body>
+</html>

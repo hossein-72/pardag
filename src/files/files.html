@@ -1,0 +1,69 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <title>فایل‌های رمزنگاری‌شده پردگ</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="stylesheet" href="files.css">
+</head>
+<body>
+  <main class="page">
+    <header>
+      <h1>📎 فایل‌های رمزنگاری‌شده پردگ</h1>
+      <p class="muted">فایل‌ها فقط در همین صفحه افزونه رمزنگاری و رمزگشایی می‌شوند و هیچ‌جا ارسال نمی‌شوند.</p>
+    </header>
+
+    <nav class="tabs">
+      <button type="button" class="tab active" data-pane="pane-decrypt">🔓 بازکردن فایل</button>
+      <button type="button" class="tab" data-pane="pane-encrypt">🔒 رمزنگاری فایل</button>
+    </nav>
+
+    <section id="pane-decrypt" class="pane active">
+      <div id="download-info" class="card" hidden></div>
+
+      <label id="drop-decrypt" class="drop">
+        <input type="file" id="decrypt-input" hidden>
+        <span class="drop-icon">📥</span>
+        <span>فایل <code>pardag-….zip</code> را اینجا رها کنید یا برای انتخاب کلیک کنید</span>
+      </label>
+
+      <div id="file-access-hint" class="card hint" hidden>
+        برای این‌که فایل‌های دانلودشده بدون انتخاب دستی باز شوند، در صفحه
+        <code>chrome://extensions</code> روی «جزئیات» پردگ بزنید و گزینه
+        <strong>«Allow access to file URLs»</strong> را روشن کنید.
+      </div>
+
+      <div id="decrypt-result" class="card" hidden>
+        <div class="row"><span>فایل:</span> <strong id="res-name"></strong></div>
+        <div class="row"><span>حجم:</span> <span id="res-size"></span></div>
+        <div class="row"><span>فرستنده:</span> <span id="res-sender"></span></div>
+        <div id="res-preview" class="preview"></div>
+        <div class="actions">
+          <button type="button" id="btn-save" class="btn primary">💾 ذخیره در دانلودها</button>
+        </div>
+        <p id="res-status" class="status"></p>
+      </div>
+
+      <p id="decrypt-error" class="error" hidden></p>
+    </section>
+
+    <section id="pane-encrypt" class="pane">
+      <p class="muted">
+        فایل برای یک چت رمزنگاری و به صورت <code>pardag-….zip</code> ذخیره می‌شود. آن را مثل یک فایل عادی در بله بفرستید.
+        در حالت محافظت‌شده می‌توانید فایل را مستقیماً روی کادر نوشتن پردگ در بله هم رها کنید.
+      </p>
+      <label class="field">
+        <span>چت مقصد</span>
+        <select id="encrypt-chat"></select>
+      </label>
+      <label id="drop-encrypt" class="drop">
+        <input type="file" id="encrypt-input" hidden>
+        <span class="drop-icon">🔒</span>
+        <span>فایل را اینجا رها کنید یا برای انتخاب کلیک کنید</span>
+      </label>
+      <p id="encrypt-status" class="status"></p>
+    </section>
+  </main>
+  <script type="module" src="files.js"></script>
+</body>
+</html>

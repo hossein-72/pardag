@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+  <meta charset="UTF-8">
+  <meta name="color-scheme" content="light">
+  <title>Pardag protected compose</title>
+  <link rel="stylesheet" href="frame.css">
+  <link rel="stylesheet" href="compose.css">
+</head>
+<body>
+  <div id="app" class="app">
+    <div id="edit-bar" class="bar edit" hidden>
+      <span>✏️ ویرایش پیام رمزنگاری‌شده</span>
+      <button type="button" id="btn-cancel-edit" class="link">انصراف</button>
+    </div>
+    <div id="state-bar" class="bar state" hidden>
+      <span id="state-text"></span>
+      <span id="state-actions" class="actions"></span>
+    </div>
+    <div id="status-bar" class="bar status" hidden>
+      <span id="status-text"></span>
+      <span id="status-actions" class="actions"></span>
+    </div>
+    <div class="row">
+      <div class="side">
+        <button type="button" id="btn-attach" class="icon" title="ارسال فایل رمزنگاری‌شده">📎</button>
+        <button type="button" id="btn-hide" class="icon small" title="استفاده موقت از کادر خود بله (برای استیکر، صدا و فایل رمزنگاری‌نشده)">⤓</button>
+      </div>
+      <div class="field">
+        <div class="meta">
+          <span id="lock-label" class="lock">🔒</span>
+          <span id="verify-chip" class="chip warn" hidden title="کد امنیتی را با مخاطب مقایسه کنید">⚠️ تأییدنشده</span>
+        </div>
+        <textarea id="input" rows="1" dir="auto" spellcheck="true" autocomplete="off" placeholder="پیام محافظت‌شده..."></textarea>
+      </div>
+      <button type="button" id="btn-send" class="send" title="ارسال رمزنگاری‌شده" disabled>➤</button>
+    </div>
+    <input type="file" id="file-input" hidden>
+  </div>
+  <div id="drop-overlay" class="drop" hidden>📎 فایل را رها کنید تا رمزنگاری و ارسال شود</div>
+  <script type="module" src="compose.js"></script>
+</body>
+</html>

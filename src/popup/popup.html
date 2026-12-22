@@ -12,8 +12,22 @@
         <span class="logo-icon">🔒</span>
         <h1>رمزنگاری سرتاسری پردگ</h1>
       </div>
-      <p class="subtitle">افزونه رمزنگاری پیام‌رسان‌های تحت وب</p>
+      <p class="subtitle">افزونه رمزنگاری پیام‌رسان‌های تحت وب <span id="app-version" class="version-chip"></span></p>
     </header>
+
+    <!-- بنر «تازه‌ها» پس از به‌روزرسانی -->
+    <div id="update-notice-banner" class="update-notice-banner" style="display: none;">
+      <span id="update-notice-text"></span>
+      <div class="backup-reminder-actions">
+        <a id="update-notice-link" class="btn link-btn" target="_blank" rel="noopener">تغییرات</a>
+        <button type="button" id="btn-dismiss-update-notice" class="onboarding-close" title="بستن">✕</button>
+      </div>
+    </div>
+
+    <div class="quick-actions">
+      <button type="button" id="btn-open-files" class="btn secondary small">📎 رمزنگاری / بازکردن فایل</button>
+      <a id="btn-check-updates" class="btn link-btn small" target="_blank" rel="noopener">بررسی نسخه جدید</a>
+    </div>
 
     <!-- بنر یادآوری پشتیبان‌گیری پس از اولین تبادل کلید موفق -->
     <div id="backup-reminder-banner" class="backup-reminder-banner" style="display: none;">
@@ -145,6 +159,35 @@
 
       <div class="card" style="margin-top: 10px;">
         <div class="backup-card-header">
+          <h4>⚙️ تنظیمات</h4>
+        </div>
+        <label class="setting-row">
+          <input type="checkbox" id="setting-protected-mode">
+          <span>
+            <strong>حالت محافظت‌شده (پیشنهادی)</strong><br>
+            <small>متن پیام در قاب جداگانه افزونه نوشته و خوانده می‌شود تا اسکریپت‌های سایت بله نتوانند متن اصلی را ببینند.</small>
+          </span>
+        </label>
+        <label class="setting-row">
+          <input type="checkbox" id="setting-auto-decrypt">
+          <span>
+            <strong>بازکردن خودکار فایل‌های رمزشده دانلودشده</strong><br>
+            <small>پس از دانلود فایل <code>pardag-….zip</code> صفحه رمزگشایی باز می‌شود و فایل اصلی جایگزین می‌شود.</small>
+          </span>
+        </label>
+        <label class="setting-row select-row">
+          <span><strong>مهلت پاسخ به درخواست تبادل کلید</strong></span>
+          <select id="setting-ttl">
+            <option value="10">۱۰ دقیقه</option>
+            <option value="60">۱ ساعت</option>
+            <option value="1440">۲۴ ساعت</option>
+            <option value="10080">۷ روز</option>
+          </select>
+        </label>
+      </div>
+
+      <div class="card" style="margin-top: 10px;">
+        <div class="backup-card-header">
           <h4>💾 پشتیبان‌گیری و بازیابی (Export / Import)</h4>
           <div class="details-tooltip-wrap">
             <button type="button" class="details-btn" aria-label="جزئیات">جزئیات</button>
@@ -226,7 +269,7 @@
         <div class="wizard-pane" data-step="1">
           <h4>🔐 نحوه رمزنگاری گفتگوها</h4>
           <ul class="wizard-list">
-            <li><strong>چت‌های خصوصی ۱:۱ (تبادل کلید RSA):</strong> درخواست تبادل کلید را ارسال کنید؛ مخاطب با پاپ‌آپ آن را تایید می‌کند (مهلت ۱۰ دقیقه) و چت به‌صورت خودکار رمزنگاری می‌شود.</li>
+            <li><strong>چت‌های خصوصی ۱:۱ (تبادل کلید RSA):</strong> درخواست تبادل کلید را ارسال کنید؛ مخاطب با پاپ‌آپ آن را تایید می‌کند (مهلت پیش‌فرض ۲۴ ساعت، قابل تغییر در تنظیمات) و چت به‌صورت خودکار رمزنگاری می‌شود.</li>
             <li><strong>گروه‌ها (پسورد مشترک):</strong> در گروه‌ها یا در صورت تمایل در چت‌های خصوصی، از روش پسورد مشترک (حداقل ۸ کاراکتر) استفاده کنید.</li>
           </ul>
         </div>
@@ -234,7 +277,8 @@
         <div class="wizard-pane" data-step="2">
           <h4>🛡️ تأیید هویت و پشتیبان‌گیری</h4>
           <ul class="wizard-list">
-            <li>در تب <strong>«لیست چت‌ها»</strong> می‌توانید کد امنیتی ۳۲ کاراکتری را با مخاطب مقایسه و تایید کنید.</li>
+            <li>پس از تبادل کلید، روی نشان «هویت تأیید نشده» بزنید و کد امنیتی را از راه دیگری (تماس صوتی یا حضوری) با مخاطب مقایسه کنید. بدون این مقایسه، تبادل کلید در برابر جعل کلید محافظت کامل ندارد.</li>
+            <li>در حالت محافظت‌شده متن را در کادر افزونه بنویسید، نه در کادر خود بله.</li>
             <li>پیش از حذف افزونه یا تعویض مرورگر، از تب <strong>«امنیت و پشتیبان‌گیری»</strong> فایل پشتیبان (<code>.pardag</code>) بگیرید تا پیام‌های قدیمی همیشه قابل خواندن بمانند.</li>
           </ul>
         </div>

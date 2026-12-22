@@ -4,8 +4,38 @@ const CHATS_KEY = CONSTANTS.STORAGE_KEYS.ENCRYPTED_CHATS;
 const TERMINATED_SESSIONS_KEY = CONSTANTS.STORAGE_KEYS.TERMINATED_SESSIONS;
 const RECOVERED_KEYS_KEY = CONSTANTS.STORAGE_KEYS.RECOVERED_PEER_KEYS;
 
+/**
+ * قفل‌های navigator.locks به مبدأ (origin) وابسته‌اند: پاپ‌آپ، قاب‌ها و Service Worker در مبدأ افزونه
+ * قفل مشترک دارند، اما Content Script در مبدأ web.bale.ai اجرا می‌شود. برای اینکه نوشتن هم‌زمان
+ * پاپ‌آپ و صفحه بله تغییرات یکدیگر را پاک نکند، Content Script تغییرات را از طریق Service Worker انجام می‌دهد.
+ */
+const IN_EXTENSION_ORIGIN =
+  typeof location !== "undefined" && location.protocol === "chrome-extension:";
+
+export const RELAYED_STORAGE_METHODS = new Set([
+  "saveChatConfig",
+  "updateChatConfig",
+  "toggleChatEnabled",
+  "removeChatConfig",
+  "resetRsaChatsForIdentityRotation",
+  "saveRecoveredPeerKey",
+  "markSessionTerminated",
+  "saveIdentity",
+  "savePendingPeer",
+  "removePendingPeer",
+  "saveSettings"
+]);
+
 export class StorageManager {
   static _mutex = Promise.resolve();
+
+  static async _relay(method, args) {
+    const res = await chrome.runtime.sendMessage({ type: "pardag-storage", method, args });
+    if (!res || !res.ok) {
+      throw new Error(res?.error || "Storage relay failed");
+    }
+    return res.result;
+  }
 
   static async _withLock(lockName, fn) {
     const runInProcessQueue = () => {
@@ -21,6 +51,54 @@ export class StorageManager {
     return runInProcessQueue();
   }
 
+  /**
+   * اجرای یک تابع زیر چند قفل هم‌زمان (به ترتیب ثابت تا بن‌بست رخ ندهد).
+   * فقط برای عملیات‌های نادر مثل بازیابی پشتیبان استفاده می‌شود.
+   */
+  static async _withLocks(lockNames, fn) {
+    const names = [...lockNames].sort();
+    const run = () => {
+      const next = this._mutex.catch(() => {}).then(fn);
+      this._mutex = next.catch(() => {});
+      return next;
+    };
+    if (typeof navigator === "undefined" || !navigator.locks || typeof navigator.locks.request !== "function") {
+      return run();
+    }
+    const acquire = (i) =>
+      i >= names.length ? run() : navigator.locks.request(names[i], { mode: "exclusive" }, () => acquire(i + 1));
+    return acquire(0);
+  }
+
+  /**
+   * ادغام اتمی داده‌های فایل پشتیبان با داده‌های فعلی.
+   * @param {object} backup محتوای رمزگشایی‌شده فایل پشتیبان
+   * @param {(current, backup) => object} merge تابع ادغام (mergeBackup)
+   */
+  static async applyBackup(backup, merge) {
+    const K = CONSTANTS.STORAGE_KEYS;
+    return this._withLocks(
+      ["bale_e2ee_chats_lock", "bale_e2ee_identity_storage_lock", "bale_e2ee_recovered_keys_lock"],
+      async () => {
+        const res = await chrome.storage.local.get([K.IDENTITY, K.ENCRYPTED_CHATS, K.RECOVERED_PEER_KEYS]);
+        const merged = merge(
+          {
+            identity: res[K.IDENTITY] || null,
+            encryptedChats: res[K.ENCRYPTED_CHATS] || {},
+            recoveredPeerKeys: res[K.RECOVERED_PEER_KEYS] || {}
+          },
+          backup
+        );
+        await chrome.storage.local.set({
+          [K.IDENTITY]: merged.identity,
+          [K.ENCRYPTED_CHATS]: merged.encryptedChats,
+          [K.RECOVERED_PEER_KEYS]: merged.recoveredPeerKeys
+        });
+        return merged.summary;
+      }
+    );
+  }
+
   static async getEncryptedChats() {
     const res = await chrome.storage.local.get(CHATS_KEY);
     return res[CHATS_KEY] || {};
@@ -31,14 +109,24 @@ export class StorageManager {
     return chats[`${messenger}_${uid}`] || null;
   }
 
-  static buildUpdatedPeerKeyHistory(existing, incomingHistory = null) {
+  /**
+   * کلید قبلی مخاطب فقط زمانی به تاریخچه منتقل می‌شود که واقعاً جایگزین یا پاک شود
+   * (نه در هر به‌روزرسانی معمولی پیکربندی).
+   */
+  static buildUpdatedPeerKeyHistory(existing, incomingHistory = null, next = null) {
     const baseList = Array.isArray(incomingHistory)
       ? incomingHistory.slice()
       : Array.isArray(existing?.peerKeyHistory)
       ? existing.peerKeyHistory.slice()
       : [];
 
+    const keyReplaced =
+      !next ||
+      next.peerSigningPublicKey !== existing?.peerSigningPublicKey ||
+      next.peerPublicKey !== existing?.peerPublicKey;
+
     if (
+      keyReplaced &&
       existing &&
       existing.peerFingerprint &&
       existing.peerSigningPublicKey &&
@@ -53,7 +141,8 @@ export class StorageManager {
       });
     }
 
-    return baseList.slice(-20);
+    const activeFp = next ? next.peerFingerprint : null;
+    return baseList.filter((h) => !activeFp || h.fingerprint !== activeFp).slice(-30);
   }
 
   static buildUpdatedPasswordHistory(existing, newPassword) {
@@ -87,6 +176,9 @@ export class StorageManager {
     enabled = true,
     extra = {}
   ) {
+    if (!IN_EXTENSION_ORIGIN) {
+      return this._relay("saveChatConfig", [messenger, uid, displayName, password, fingerprint, enabled, extra]);
+    }
     return this._withLock("bale_e2ee_chats_lock", async () => {
       const chats = await this.getEncryptedChats();
       const key = `${messenger}_${uid}`;
@@ -98,12 +190,6 @@ export class StorageManager {
         fp = mode === "rsa" ? existing.peerFingerprint || "" : existing.fingerprint || "";
       }
 
-      const peerKeyHistory = this.buildUpdatedPeerKeyHistory(
-        existing,
-        extra.peerKeyHistory
-      );
-      const passwordHistory = this.buildUpdatedPasswordHistory(existing, password);
-
       const next = {
         ...existing,
         messenger,
@@ -113,10 +199,15 @@ export class StorageManager {
         mode,
         enabled,
         updatedAt: Date.now(),
-        ...extra,
-        peerKeyHistory,
-        passwordHistory
+        ...extra
       };
+      const passwordChanged = typeof password === "string" && password.length > 0;
+      next.peerKeyHistory = this.buildUpdatedPeerKeyHistory(existing, extra.peerKeyHistory, next);
+      next.passwordHistory = passwordChanged
+        ? this.buildUpdatedPasswordHistory(existing, password)
+        : Array.isArray(existing.passwordHistory)
+        ? existing.passwordHistory
+        : [];
 
       if (typeof password === "string" && password.length > 0) {
         next.password = password;
@@ -131,6 +222,10 @@ export class StorageManager {
   }
 
   static async updateChatConfig(messenger, uid, patch) {
+    if (!IN_EXTENSION_ORIGIN) {
+      if (typeof patch === "function") throw new Error("Function patches cannot be relayed");
+      return this._relay("updateChatConfig", [messenger, uid, patch]);
+    }
     return this._withLock("bale_e2ee_chats_lock", async () => {
       const chats = await this.getEncryptedChats();
       const key = `${messenger}_${uid}`;
@@ -140,20 +235,20 @@ export class StorageManager {
       const patchData = typeof patch === "function" ? patch(existing) : patch;
       if (!patchData) return existing;
 
-      const peerKeyHistory = this.buildUpdatedPeerKeyHistory(
-        existing,
-        patchData.peerKeyHistory
-      );
-      const passwordHistory = this.buildUpdatedPasswordHistory(
-        existing,
-        patchData.password
-      );
+      const next = { ...existing, ...patchData };
+      const passwordChanged =
+        typeof patchData.password === "string" &&
+        patchData.password.length > 0 &&
+        patchData.password !== existing.password;
 
       chats[key] = {
-        ...existing,
-        ...patchData,
-        peerKeyHistory,
-        passwordHistory,
+        ...next,
+        peerKeyHistory: this.buildUpdatedPeerKeyHistory(existing, patchData.peerKeyHistory, next),
+        passwordHistory: passwordChanged
+          ? this.buildUpdatedPasswordHistory(existing, patchData.password)
+          : Array.isArray(existing.passwordHistory)
+          ? existing.passwordHistory
+          : [],
         updatedAt: Date.now()
       };
       await chrome.storage.local.set({ [CHATS_KEY]: chats });
@@ -162,6 +257,7 @@ export class StorageManager {
   }
 
   static async toggleChatEnabled(messenger, uid) {
+    if (!IN_EXTENSION_ORIGIN) return this._relay("toggleChatEnabled", [messenger, uid]);
     return this._withLock("bale_e2ee_chats_lock", async () => {
       const chats = await this.getEncryptedChats();
       const key = `${messenger}_${uid}`;
@@ -176,6 +272,7 @@ export class StorageManager {
   }
 
   static async removeChatConfig(messenger, uid) {
+    if (!IN_EXTENSION_ORIGIN) return this._relay("removeChatConfig", [messenger, uid]);
     return this._withLock("bale_e2ee_chats_lock", async () => {
       const chats = await this.getEncryptedChats();
       const key = `${messenger}_${uid}`;
@@ -185,6 +282,7 @@ export class StorageManager {
   }
 
   static async resetRsaChatsForIdentityRotation() {
+    if (!IN_EXTENSION_ORIGIN) return this._relay("resetRsaChatsForIdentityRotation", []);
     return this._withLock("bale_e2ee_chats_lock", async () => {
       const chats = await this.getEncryptedChats();
       let resetCount = 0;
@@ -199,6 +297,8 @@ export class StorageManager {
           ...existing,
           handshakeState: CONSTANTS.HANDSHAKE_STATES.EXPIRED,
           sessionId: null,
+          ownSessionId: null,
+          ownSessionStartedAt: null,
           peerPublicKey: null,
           peerSigningPublicKey: null,
           peerEcdhPublicKey: null,
@@ -238,6 +338,7 @@ export class StorageManager {
 
   static async saveRecoveredPeerKey(messenger, uid, entry) {
     if (!uid || !entry || !entry.fingerprint || !entry.signingPublicKeySpki) return null;
+    if (!IN_EXTENSION_ORIGIN) return this._relay("saveRecoveredPeerKey", [messenger, uid, entry]);
     return this._withLock("bale_e2ee_recovered_keys_lock", async () => {
       const all = await this.getAllRecoveredPeerKeys();
       const key = `${messenger}_${uid}`;
@@ -269,6 +370,7 @@ export class StorageManager {
   }
 
   static async markSessionTerminated(sessionKey, reason = "expired") {
+    if (!IN_EXTENSION_ORIGIN) return this._relay("markSessionTerminated", [sessionKey, reason]);
     if (!sessionKey) return;
     return this._withLock("bale_e2ee_terminated_sessions_lock", async () => {
       const sessions = await this.getTerminatedSessions();
@@ -456,6 +558,7 @@ export class StorageManager {
   }
 
   static async saveIdentity(identity) {
+    if (!IN_EXTENSION_ORIGIN) return this._relay("saveIdentity", [identity]);
     return this._withLock("bale_e2ee_identity_storage_lock", async () => {
       const existing = await this.getIdentity();
       if (
@@ -474,7 +577,7 @@ export class StorageManager {
             signing: existing.signing,
             retiredAt: Date.now()
           }
-        ].slice(-20);
+        ].slice(-100);
         identity = { ...identity, history: nextHistory };
       } else if (existing && Array.isArray(existing.history) && !Array.isArray(identity.history)) {
         identity = { ...identity, history: existing.history };
@@ -527,6 +630,7 @@ export class StorageManager {
   }
 
   static async savePendingPeer(messenger, uid, data) {
+    if (!IN_EXTENSION_ORIGIN) return this._relay("savePendingPeer", [messenger, uid, data]);
     return this._withLock("bale_e2ee_pending_peers_lock", async () => {
       const peers = await this.getPendingPeers();
       const key = `${messenger}_${uid}`;
@@ -545,6 +649,7 @@ export class StorageManager {
   }
 
   static async removePendingPeer(messenger, uid) {
+    if (!IN_EXTENSION_ORIGIN) return this._relay("removePendingPeer", [messenger, uid]);
     return this._withLock("bale_e2ee_pending_peers_lock", async () => {
       const peers = await this.getPendingPeers();
       delete peers[`${messenger}_${uid}`];
@@ -559,10 +664,56 @@ export class StorageManager {
   // ---------------------------------------------------------------------------
 
   static async getKeyExchangeTtlMinutes() {
+    const key = CONSTANTS.STORAGE_KEYS.KEY_EXCHANGE_TTL_MINUTES;
+    const res = await chrome.storage.local.get(key);
+    const value = Number(res[key]);
+    if (CONSTANTS.KEY_EXCHANGE_TTL_OPTIONS_MINUTES.includes(value)) return value;
     return Math.round(CONSTANTS.KEY_EXCHANGE_TTL_MS / 60000);
   }
 
   static async getKeyExchangeTtlMs() {
-    return CONSTANTS.KEY_EXCHANGE_TTL_MS;
+    return (await this.getKeyExchangeTtlMinutes()) * 60000;
+  }
+
+  static async setKeyExchangeTtlMinutes(minutes) {
+    const value = Number(minutes);
+    if (!CONSTANTS.KEY_EXCHANGE_TTL_OPTIONS_MINUTES.includes(value)) {
+      throw new Error("Invalid TTL");
+    }
+    await chrome.storage.local.set({ [CONSTANTS.STORAGE_KEYS.KEY_EXCHANGE_TTL_MINUTES]: value });
+    return value;
+  }
+
+  // ---------------------------------------------------------------------------
+  // تنظیمات
+  // ---------------------------------------------------------------------------
+
+  static async getSettings() {
+    const key = CONSTANTS.STORAGE_KEYS.SETTINGS;
+    const res = await chrome.storage.local.get(key);
+    return { ...CONSTANTS.DEFAULT_SETTINGS, ...(res[key] || {}) };
+  }
+
+  static async saveSettings(patch) {
+    if (!IN_EXTENSION_ORIGIN) return this._relay("saveSettings", [patch]);
+    return this._withLock("bale_e2ee_settings_lock", async () => {
+      const current = await this.getSettings();
+      const next = { ...current };
+      for (const k of Object.keys(CONSTANTS.DEFAULT_SETTINGS)) {
+        if (patch && Object.prototype.hasOwnProperty.call(patch, k)) {
+          next[k] = typeof CONSTANTS.DEFAULT_SETTINGS[k] === "boolean" ? Boolean(patch[k]) : patch[k];
+        }
+      }
+      await chrome.storage.local.set({ [CONSTANTS.STORAGE_KEYS.SETTINGS]: next });
+      return next;
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // پیش‌نویس قاب نوشتن محافظت‌شده (در حافظه افزونه، نه صفحه بله)
+  // ---------------------------------------------------------------------------
+
+  static composeDraftKey(messenger, uid) {
+    return `${CONSTANTS.STORAGE_KEYS.COMPOSE_DRAFT_PREFIX}${encodeURIComponent(messenger)}:${encodeURIComponent(String(uid))}`;
   }
 }

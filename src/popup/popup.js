@@ -2,6 +2,7 @@ import { StorageManager } from '../shared/storage.js';
 import { IdentityManager } from '../shared/identity.js';
 import { CryptoEngine } from '../content/crypto/crypto.js';
 import { CONSTANTS } from '../shared/constants.js';
+import { createBackupFile, readBackupFile, mergeBackup } from '../shared/backup.js';
 
 document.addEventListener("DOMContentLoaded", async () => {
 
@@ -548,6 +549,20 @@ document.addEventListener("DOMContentLoaded", async () => {
     let shouldTriggerAckInTab = false;
     let shouldTriggerSynInTab = false;
 
+    const existingIsRsa = existing && (existing.mode === "rsa" || (!existing.mode && !existing.password));
+    const hasActiveOrOpen =
+      existing && (existing.peerPublicKey || existing.ownSessionId ||
+        existing.handshakeState === CONSTANTS.HANDSHAKE_STATES.AWAITING_ACK);
+    if (mode === "rsa" && existingIsRsa && hasActiveOrOpen && !approvedViaBanner && !existing.pendingCandidate) {
+      // ویرایش چت RSA موجود فقط نام را تغییر می‌دهد؛ تبادل کلید از نو شروع نمی‌شود
+      await StorageManager.updateChatConfig(messenger, uid, { displayName });
+      showPopupToast(`نام چت به «${displayName}» تغییر کرد.`, "success");
+      resetForm();
+      await renderChatsList();
+      switchTab("tab-chats-list");
+      return;
+    }
+
     if (mode === "password") {
       fingerprint = await CryptoEngine.getKeyFingerprint(password);
     } else {
@@ -797,25 +812,47 @@ document.addEventListener("DOMContentLoaded", async () => {
     }
 
     await StorageManager.removePendingPeer(chat.messenger, chat.uid);
-    await StorageManager.removeChatConfig(chat.messenger, chat.uid);
+    const latest = await StorageManager.getChatConfig(chat.messenger, chat.uid);
+    if (latest && latest.peerPublicKey && latest.peerSigningPublicKey) {
+      // کلید فعال قبلی حفظ می‌شود؛ فقط درخواست باز ما بسته می‌شود
+      await StorageManager.updateChatConfig(chat.messenger, chat.uid, {
+        ownSessionId: null,
+        ownSessionStartedAt: null,
+        handshakeState: CONSTANTS.HANDSHAKE_STATES.ACTIVE
+      });
+    } else if (latest) {
+      await StorageManager.removeChatConfig(chat.messenger, chat.uid);
+    }
     showPopupToast("فرایند تبادل کلید با موفقیت لغو شد.", "info");
     await renderChatsList(searchInput.value.trim().toLowerCase());
   }
 
   async function rejectPeerKeyFromPopup(chat) {
     const tab = await findBaleTabForAction();
+    let handled = false;
     if (tab) {
       try {
-        await chrome.tabs.sendMessage(tab.id, {
-          action: "reject_peer_key",
-          uid: chat.uid
-        });
+        const res = await chrome.tabs.sendMessage(tab.id, { action: "reject_peer_key", uid: chat.uid });
+        handled = Boolean(res && res.ok);
       } catch {}
     }
     await StorageManager.removePendingPeer(chat.messenger, chat.uid);
-    if (!chat.peerPublicKey || chat.keyChanged) {
-      await StorageManager.removeChatConfig(chat.messenger, chat.uid);
+
+    if (!handled) {
+      // بدون تب بله: درخواست رد می‌شود ولی کلید تأییدشده قبلی (اگر هست) حفظ می‌شود
+      if (chat.peerPublicKey && chat.peerSigningPublicKey) {
+        await StorageManager.updateChatConfig(chat.messenger, chat.uid, {
+          pendingCandidate: null,
+          keyChanged: false,
+          handshakeState: CONSTANTS.HANDSHAKE_STATES.ACTIVE
+        });
+      } else if (!chat.ownSessionId) {
+        await StorageManager.removeChatConfig(chat.messenger, chat.uid);
+      } else {
+        await StorageManager.updateChatConfig(chat.messenger, chat.uid, { pendingCandidate: null });
+      }
     }
+    showPopupToast("درخواست رد شد. کلید قبلی (در صورت وجود) حفظ شد.", "info");
     await renderChatsList(searchInput.value.trim().toLowerCase());
   }
 
@@ -1144,29 +1181,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       const identity = await IdentityManager.getIdentity();
       const encryptedChats = await StorageManager.getEncryptedChats();
       const recoveredPeerKeys = await StorageManager.getAllRecoveredPeerKeys();
-      const ttlMinutes = 10;
-
-      const rawPayload = JSON.stringify({
-        format: "pardag-backup-v1",
-        exportedAt: Date.now(),
-        identity,
-        encryptedChats,
-        recoveredPeerKeys,
-        keyExchangeTtlMinutes: ttlMinutes
-      });
-
-      const encryptedBlob = await CryptoEngine.encrypt(rawPayload, pwd);
-      const fileContent = JSON.stringify(
-        {
-          app: "Pardag E2EE",
-          version: 1,
-          fingerprint: identity.fingerprint,
-          createdAt: new Date().toISOString(),
-          payload: encryptedBlob
-        },
-        null,
-        2
-      );
+      const fileContent = await createBackupFile({ identity, encryptedChats, recoveredPeerKeys }, pwd);
 
       const blob = new Blob([fileContent], { type: "application/json;charset=utf-8" });
       const url = URL.createObjectURL(blob);
@@ -1232,68 +1247,125 @@ document.addEventListener("DOMContentLoaded", async () => {
       return;
     }
 
+    let parsed;
     try {
-      const text = await file.text();
-      let encryptedPayload = text.trim();
-      if (encryptedPayload.startsWith("{")) {
-        const wrapper = JSON.parse(encryptedPayload);
-        encryptedPayload = wrapper.payload;
-      }
+      parsed = await readBackupFile(await file.text(), pwd);
+      if (!IdentityManager.isValid(parsed.identity)) throw new Error("BAD_IDENTITY");
+    } catch {
+      showBackupStatus("❌ رمز عبور اشتباه است یا فایل پشتیبان آسیب دیده است.", true);
+      return;
+    }
 
-      if (!encryptedPayload) {
-        throw new Error("فرمت فایل پشتیبان نامعتبر است.");
-      }
+    try {
+      const current = await IdentityManager.getIdentity().catch(() => null);
+      const sameIdentity = current && current.fingerprint === parsed.identity.fingerprint;
+      const chatCount = Object.keys(parsed.encryptedChats || {}).length;
+      const message = sameIdentity
+        ? `فایل پشتیبان مربوط به همین هویت (${parsed.identity.fingerprint}) است.\n` +
+          `${chatCount} چت موجود در فایل با چت‌های فعلی ادغام می‌شود؛ هیچ چتی حذف نمی‌شود.\n\nادامه می‌دهید؟`
+        : `هویت فایل پشتیبان (${parsed.identity.fingerprint}) با هویت فعلی (${current?.fingerprint || "—"}) فرق دارد.\n\n` +
+          "• هویت فایل پشتیبان فعال می‌شود و کلیدهای فعلی در تاریخچه حفظ می‌شوند تا پیام‌های قدیمی همچنان باز شوند.\n" +
+          "• چت‌های RSA که فقط با هویت فعلی ساخته شده‌اند نیاز به تبادل کلید دوباره خواهند داشت.\n\nادامه می‌دهید؟";
+      if (!(await showPopupConfirm(message))) return;
 
-      const decryptedJson = await CryptoEngine.decrypt(encryptedPayload, pwd);
-      const parsed = JSON.parse(decryptedJson);
-
-      if (!parsed || parsed.format !== "pardag-backup-v1" || !IdentityManager.isValid(parsed.identity)) {
-        throw new Error("محتوای فایل پشتیبان معتبر نیست.");
-      }
-
-      if (
-        !await showPopupConfirm(
-          `فایل پشتیبان با اثرانگشت ${parsed.identity.fingerprint} تایید شد.\n` +
-            "آیا مطمئن هستید که می‌خواهید هویت و تنظیمات چت‌های ذخیره‌شده بازیابی شوند؟"
-        )
-      ) {
-        return;
-      }
-
-      const toStore = {
-        [CONSTANTS.STORAGE_KEYS.IDENTITY]: parsed.identity,
-        [CONSTANTS.STORAGE_KEYS.ENCRYPTED_CHATS]: parsed.encryptedChats || {},
-        [CONSTANTS.STORAGE_KEYS.RECOVERED_PEER_KEYS]: parsed.recoveredPeerKeys || {}
-      };
-
-      await chrome.storage.local.set(toStore);
+      const summary = await StorageManager.applyBackup(parsed, mergeBackup);
       IdentityManager.clearCache();
 
       renderIdentityFingerprint();
-  await initOnboardingCard();
-  await initBackupReminder();
       await renderChatsList();
 
       let syncedLive = false;
       const baleTab = await findBaleTabForAction();
       if (baleTab) {
         try {
-          const res = await chrome.tabs.sendMessage(baleTab.id, {
-            action: "sync_after_backup"
-          });
+          const res = await chrome.tabs.sendMessage(baleTab.id, { action: "sync_after_backup" });
           if (res && res.ok) syncedLive = true;
         } catch {}
       }
 
-      showBackupStatus(
-        syncedLive
-          ? `✅ هویت (${parsed.identity.fingerprint}) و چت‌ها بازیابی و صفحه بله به‌صورت خودکار همگام‌سازی شد.`
-          : `✅ هویت (${parsed.identity.fingerprint}) و چت‌ها با موفقیت بازیابی شدند.`
-      );
-    } catch {
-      showBackupStatus("❌ رمز عبور اشتباه است یا فایل پشتیبان آسیب دیده است.", true);
+      const parts = [
+        `✅ بازیابی انجام شد (هویت فعال: ${summary.fingerprint}).`,
+        `چت‌های جدید: ${summary.chatsAdded}، ادغام‌شده: ${summary.chatsMerged}، بدون تغییر: ${summary.chatsKept}`
+      ];
+      if (summary.chatsReset) parts.push(`${summary.chatsReset} چت RSA نیاز به تبادل کلید دوباره دارد.`);
+      if (syncedLive) parts.push("صفحه بله همگام‌سازی شد.");
+      showBackupStatus(parts.join("\n"));
+    } catch (err) {
+      showBackupStatus(`❌ بازیابی ناموفق بود: ${err.message || err}`, true);
     }
   });
+
+  // ---------------------------------------------------------------------------
+  // تنظیمات، نسخه و اعلان به‌روزرسانی
+  // ---------------------------------------------------------------------------
+
+  async function initSettings() {
+    const settings = await StorageManager.getSettings();
+    const protectedEl = document.getElementById("setting-protected-mode");
+    const autoEl = document.getElementById("setting-auto-decrypt");
+    const ttlEl = document.getElementById("setting-ttl");
+    if (protectedEl) {
+      protectedEl.checked = Boolean(settings.protectedMode);
+      protectedEl.addEventListener("change", async () => {
+        if (!protectedEl.checked) {
+          const ok = await showPopupConfirm(
+            "در حالت کلاسیک، متن پیام در کادر خود بله نوشته و متن رمزگشایی‌شده داخل صفحه بله نمایش داده می‌شود؛ " +
+              "یعنی اسکریپت‌های سایت بله می‌توانند متن اصلی را ببینند.\n\nحالت محافظت‌شده خاموش شود؟"
+          );
+          if (!ok) {
+            protectedEl.checked = true;
+            return;
+          }
+        }
+        await StorageManager.saveSettings({ protectedMode: protectedEl.checked });
+        showPopupToast(protectedEl.checked ? "حالت محافظت‌شده روشن شد." : "حالت کلاسیک فعال شد.", "info");
+      });
+    }
+    if (autoEl) {
+      autoEl.checked = Boolean(settings.autoDecryptDownloads);
+      autoEl.addEventListener("change", () =>
+        StorageManager.saveSettings({ autoDecryptDownloads: autoEl.checked })
+      );
+    }
+    if (ttlEl) {
+      ttlEl.value = String(await StorageManager.getKeyExchangeTtlMinutes());
+      ttlEl.addEventListener("change", async () => {
+        await StorageManager.setKeyExchangeTtlMinutes(Number(ttlEl.value));
+        showPopupToast("مهلت پاسخ به درخواست‌های جدید تغییر کرد.", "info");
+      });
+    }
+  }
+
+  async function initVersionInfo() {
+    const version = chrome.runtime.getManifest().version;
+    const chip = document.getElementById("app-version");
+    if (chip) chip.textContent = `v${version}`;
+    const updates = document.getElementById("btn-check-updates");
+    if (updates) updates.href = CONSTANTS.RELEASES_URL;
+
+    const key = CONSTANTS.STORAGE_KEYS.UPDATE_NOTICE;
+    const res = await chrome.storage.local.get(key);
+    const notice = res[key];
+    const banner = document.getElementById("update-notice-banner");
+    if (notice && banner && !notice.dismissed) {
+      document.getElementById("update-notice-text").textContent =
+        `پردگ به نسخه ${notice.version} به‌روز شد.`;
+      document.getElementById("update-notice-link").href = CONSTANTS.CHANGELOG_URL;
+      banner.style.display = "flex";
+      document.getElementById("btn-dismiss-update-notice")?.addEventListener("click", async () => {
+        banner.style.display = "none";
+        await chrome.storage.local.set({ [key]: { ...notice, dismissed: true } });
+      });
+    }
+
+    document.getElementById("btn-open-files")?.addEventListener("click", async () => {
+      await chrome.tabs.create({ url: chrome.runtime.getURL("src/files/files.html") });
+      window.close();
+    });
+  }
+
+  await initSettings();
+  await initVersionInfo();
 
   // ---------------------------------------------------------------------------
   // ۱۱. نمایش اثر انگشت هویت
