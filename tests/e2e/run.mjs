@@ -187,6 +187,16 @@ try {
     await waitFor(async () => (await readerTexts(alice)).some((t) => t.includes(secret)), { label: "alice reads own" });
   });
 
+  await step("compose box hides while Bale shows something over its input (call screen)", async () => {
+    const host = alice.page.locator("#pardag-compose-host");
+    const shown = async () => (await host.evaluate((el) => getComputedStyle(el).display)) !== "none";
+    await waitFor(shown, { label: "compose visible before call" });
+    await alice.page.evaluate(() => window.__startCall());
+    await waitFor(async () => !(await shown()), { label: "compose hidden during call" });
+    await alice.page.evaluate(() => window.__endCall());
+    await waitFor(shown, { label: "compose back after call" });
+  });
+
   await step("a forged/unknown message is not shown as trusted", async () => {
     // یک نسخه دست‌کاری‌شده از پیام واقعی (یک نویسه از وسط متن رمزشده عوض می‌شود)
     assert.ok(sentCiphertext.startsWith("PARDAG"), "need the real ciphertext");

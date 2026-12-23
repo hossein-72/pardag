@@ -14,7 +14,9 @@
   .composer { display:flex; align-items:center; gap:12px; padding:16px 16px; background:#fff; }
   .composer .icon { width:36px; height:36px; border-radius:50%; border:0; background:transparent; font-size:22px; }
   #editable-message-text { flex:1; min-height:24px; padding:10px 8px; outline:none; }
-  #editable-message-text:empty::before { content:"پیام خود را بنویسید..."; color:#94a3b8; }
+  .input-wrap { flex:1; position:relative; }
+  .placeholder { position:absolute; inset:0; padding:10px 8px; color:#94a3b8; }
+  .call-screen { position:fixed; inset:0; z-index:1000; background:#0f172a; color:#fff; display:flex; align-items:center; justify-content:center; font-size:24px; }
 </style>
 </head>
 <body>
@@ -23,7 +25,10 @@
   <div class="composer">
     <input type="file" id="attach" style="display:none">
     <button type="button" class="icon" aria-label="Voice">🎙️</button>
-    <div contenteditable="true" role="textbox" id="editable-message-text"></div>
+    <div class="input-wrap">
+      <div contenteditable="true" role="textbox" id="editable-message-text"></div>
+      <div class="placeholder">پیام خود را بنویسید...</div>
+    </div>
     <button type="button" class="icon" aria-label="Emoji">🙂</button>
     <button type="button" class="icon" aria-label="Attach">⊕</button>
     <button type="button" aria-label="ارسال" class="send-btn icon">➤</button>
@@ -52,6 +57,20 @@
       window.__files.push({ name: f.name, b64: btoa(bin) });
     }
   });
+  // مثل بله: متن راهنما یک لایه جدا روی کادر است
+  const placeholder = document.querySelector(".placeholder");
+  const syncPlaceholder = () => { placeholder.style.display = input.innerText.trim() ? "none" : "block"; };
+  input.addEventListener("input", syncPlaceholder);
+  placeholder.addEventListener("click", () => input.focus());
+  new MutationObserver(syncPlaceholder).observe(input, { childList: true, characterData: true, subtree: true });
+  window.__startCall = () => {
+    const el = document.createElement("div");
+    el.className = "call-screen";
+    el.id = "call-screen";
+    el.textContent = "📞 در حال تماس...";
+    document.body.appendChild(el);
+  };
+  window.__endCall = () => document.getElementById("call-screen")?.remove();
   window.__addMessage = (text, out) => {
     const el = document.createElement("div");
     el.className = "message " + (out ? "message-out" : "message-in");

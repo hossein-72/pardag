@@ -99,7 +99,38 @@ export class ProtectedFrames {
   // -------------------------------------------------------------------------
 
   isComposeActive() {
-    return Boolean(this.compose && this.compose.host.isConnected && !this.hidden);
+    return Boolean(this.compose && this.compose.host.isConnected && !this.hidden && !this.occluded);
+  }
+
+  /**
+   * آیا کادر پیام بله واقعاً دیده می‌شود؟ وقتی بله چیزی روی آن نشان می‌دهد
+   * (صفحه تماس، پنجره‌ها، نمایشگر عکس) قاب نوشتن هم باید پنهان شود، چون قاب
+   * با z-index بالا روی همه‌چیز قرار می‌گیرد.
+   */
+  isBaleInputUncovered(inputEl, rect) {
+    if (!inputEl || !rect || typeof document.elementsFromPoint !== "function") return Boolean(rect);
+    const host = this.compose?.host;
+    const restore = document.getElementById(RESTORE_BTN_ID);
+    const composer = this.controller.adapter.getComposerElement?.();
+    const belongsToComposer = (el) =>
+      inputEl === el || inputEl.contains(el) || el.contains(inputEl) ||
+      Boolean(composer && composer.contains(el));
+    const y = Math.round(rect.top + rect.height / 2);
+    if (y < 0 || y >= window.innerHeight) return false;
+    const xs = [0.15, 0.5, 0.85].map((f) => Math.round(rect.left + rect.width * f));
+    let covered = 0;
+    for (const x of xs) {
+      if (x < 0 || x >= window.innerWidth) {
+        covered++;
+        continue;
+      }
+      const top = document
+        .elementsFromPoint(x, y)
+        .find((el) => !(host && host.contains(el)) && el !== restore && !restore?.contains(el));
+      if (!top || !belongsToComposer(top)) covered++;
+    }
+    // اگر بیشتر نقاط پوشیده باشند، کادر بله زیر چیز دیگری است
+    return covered < 2;
   }
 
   /**
@@ -167,9 +198,9 @@ export class ProtectedFrames {
 
   updateVisibility() {
     if (!this.compose) return;
-    this.compose.host.style.display = this.hidden ? "none" : "block";
+    this.compose.host.style.display = this.hidden || this.occluded ? "none" : "block";
     let btn = document.getElementById(RESTORE_BTN_ID);
-    if (this.hidden) {
+    if (this.hidden && !this.occluded) {
       if (!btn) {
         btn = document.createElement("button");
         btn.id = RESTORE_BTN_ID;
@@ -215,35 +246,31 @@ export class ProtectedFrames {
     if (!this.compose.host.isConnected) {
       document.body.appendChild(this.compose.host);
     }
+    const rect = this.controller.getComposerRect();
+    const inputEl = this.controller.adapter.getInputElement();
+    const occluded = !rect || !this.isBaleInputUncovered(inputEl, inputEl?.getBoundingClientRect?.());
+    if (occluded !== Boolean(this.occluded)) {
+      this.occluded = occluded;
+      this.updateVisibility();
+    }
+
     const btn = document.getElementById(RESTORE_BTN_ID);
     if (btn) this.positionRestoreButton(btn);
-    if (this.hidden) return;
+    if (this.hidden || this.occluded) return;
 
-    const rect = this.controller.getComposerRect();
     const vh = window.innerHeight;
-    const vw = window.innerWidth;
     const wanted = Math.max(40, this.compose.height || 48);
     const s = this.compose.host.style;
 
-    if (rect && rect.width > 120) {
-      // تا جایی که محتوا جا می‌شود، قاب دقیقاً روی کادر بله قرار می‌گیرد؛
-      // فقط وقتی متن چندخطی یا نوار وضعیت اضافه شود، از پایین کادر به سمت بالا بزرگ می‌شود.
-      const height = Math.min(Math.max(wanted, rect.height), Math.round(vh * 0.6));
-      const bottom = Math.min(vh, rect.bottom);
-      const top = height <= rect.height ? rect.top : bottom - height;
-      s.left = `${Math.round(rect.left)}px`;
-      s.width = `${Math.round(rect.width)}px`;
-      s.top = `${Math.round(top)}px`;
-      s.height = `${Math.round(height)}px`;
-    } else {
-      // اگر کادر پیام بله پیدا نشد، قاب را به‌صورت شناور در پایین صفحه نشان می‌دهیم
-      const width = Math.min(640, Math.round(vw * 0.9));
-      const height = Math.min(wanted, Math.round(vh * 0.6));
-      s.left = `${Math.round((vw - width) / 2)}px`;
-      s.width = `${width}px`;
-      s.top = `${Math.round(vh - height - 12)}px`;
-      s.height = `${height}px`;
-    }
+    // تا جایی که محتوا جا می‌شود، قاب دقیقاً روی کادر بله قرار می‌گیرد؛
+    // فقط وقتی متن چندخطی یا نوار وضعیت اضافه شود، از پایین کادر به سمت بالا بزرگ می‌شود.
+    const height = Math.min(Math.max(wanted, rect.height), Math.round(vh * 0.6));
+    const bottom = Math.min(vh, rect.bottom);
+    const top = height <= rect.height ? rect.top : bottom - height;
+    s.left = `${Math.round(rect.left)}px`;
+    s.width = `${Math.round(rect.width)}px`;
+    s.top = `${Math.round(top)}px`;
+    s.height = `${Math.round(height)}px`;
   }
 
   composeStyle() {
