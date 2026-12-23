@@ -109,3 +109,21 @@ button.send:disabled { opacity: 0.4; cursor: default; }
   font-size: 13px;
 }
 .drop[hidden] { display: none; }
+
+/* ---- ظاهر کپی‌شده از کادر پیام بله ---- */
+textarea {
+  font-weight: var(--pardag-font-weight, inherit);
+  line-height: var(--pardag-line-height, 1.5);
+  letter-spacing: var(--pardag-letter-spacing, normal);
+  caret-color: var(--pardag-accent);
+}
+textarea::placeholder { color: var(--pardag-placeholder, var(--pardag-muted)); opacity: 1; }
+:root.bale-look .field {
+  background: var(--pardag-field-bg);
+  border: var(--pardag-field-border);
+  border-radius: var(--pardag-field-radius);
+  padding: 0 4px 0 8px;
+}
+:root.bale-look .field:focus-within { border: var(--pardag-field-border); }
+:root.bale-look textarea { padding: var(--pardag-input-padding, 6px 0); padding-inline-start: 0; }
+:root.bale-look .lock { opacity: 0.75; font-size: 12px; }

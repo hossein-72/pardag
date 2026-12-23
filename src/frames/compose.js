@@ -23,6 +23,7 @@ let permission = { ok: false, reason: "no_config" };
 let sending = false;
 let draftTimer = null;
 let ttlMs = CONSTANTS.KEY_EXCHANGE_TTL_MS;
+let basePlaceholder = "";
 
 function draftKey() {
   return StorageManager.composeDraftKey(ctx.messenger, ctx.uid);
@@ -82,7 +83,7 @@ function renderState() {
   const mode = chat ? chat.mode || (chat.password ? "password" : "rsa") : null;
   const label = `${ctx.displayName || ctx.uid} · ${mode === "password" ? "کلید مشترک" : "تبادل کلید"}`;
   $("lock-label").title = `رمزنگاری فعال: ${label}`;
-  input.placeholder = `پیام محافظت‌شده${ctx.displayName ? ` به ${ctx.displayName}` : ""}...`;
+  input.placeholder = basePlaceholder || `پیام محافظت‌شده${ctx.displayName ? ` به ${ctx.displayName}` : ""}...`;
   $("verify-chip").hidden = !(permission.ok && mode === "rsa" && !chat.verified);
 
   if (permission.ok) {
@@ -313,6 +314,51 @@ function wireEvents() {
   });
 }
 
+/** ظاهر کادر بله (خوانده‌شده توسط افزونه از صفحه) روی کادر محافظت‌شده اعمال می‌شود. */
+function applyComposerLook(style) {
+  const root = document.documentElement.style;
+  const set = (name, value) => {
+    if (value) root.setProperty(name, value);
+  };
+  set("--pardag-font-weight", style.fontWeight);
+  set("--pardag-line-height", style.lineHeight && style.lineHeight !== "normal" ? style.lineHeight : "");
+  set("--pardag-letter-spacing", style.letterSpacing && style.letterSpacing !== "normal" ? style.letterSpacing : "");
+  set("--pardag-input-padding", style.padding);
+  set("--pardag-placeholder", style.placeholderColor);
+  set("--pardag-accent", style.accent);
+  if (style.field) {
+    document.documentElement.classList.add("bale-look");
+    set("--pardag-field-bg", style.field.background);
+    set("--pardag-field-border", style.field.border);
+    set("--pardag-field-radius", style.field.radius);
+  } else if (style.background) {
+    // کادر بله جعبه جداگانه‌ای ندارد؛ کادر ما هم بدون حاشیه و هم‌رنگ نوار پیام است
+    document.documentElement.classList.add("bale-look");
+    set("--pardag-field-bg", "transparent");
+    set("--pardag-field-border", "0");
+    set("--pardag-field-radius", "0");
+  }
+  if (style.placeholderText && style.placeholderText !== basePlaceholder) {
+    basePlaceholder = style.placeholderText;
+    input.placeholder = basePlaceholder;
+  }
+}
+
+/** ظاهر بله ممکن است بعداً عوض شود (تم تیره/روشن، بارگذاری دیرهنگام فونت). */
+function followComposerLook(initial) {
+  let last = JSON.stringify(initial || {});
+  setInterval(async () => {
+    if (document.hidden) return;
+    const res = await request("compose-style").catch(() => null);
+    if (!res || !res.ok || !res.style) return;
+    const next = JSON.stringify(res.style);
+    if (next === last) return;
+    last = next;
+    applyTheme(res.style);
+    applyComposerLook(res.style);
+  }, 3000);
+}
+
 async function init() {
   watchHeight($("app"));
   const res = await request("compose-init");
@@ -322,6 +368,8 @@ async function init() {
   }
   ctx = res;
   applyTheme(res.style || {});
+  applyComposerLook(res.style || {});
+  followComposerLook(res.style);
   wireEvents();
   await refresh();
   if (ctx.editing) {

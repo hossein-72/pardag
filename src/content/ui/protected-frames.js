@@ -273,15 +273,82 @@ export class ProtectedFrames {
     s.height = `${Math.round(height)}px`;
   }
 
+  /**
+   * ظاهر کادر پیام بله را از استایل‌های محاسبه‌شده خودش می‌خوانیم تا کادر محافظت‌شده
+   * همان فونت، رنگ، فاصله‌ها، پس‌زمینه، حاشیه و گردی گوشه‌ها را داشته باشد.
+   * (خود کادر بله را نمی‌توان کپی کرد: کد آن در صفحه بله اجرا می‌شود و متن را می‌بیند.)
+   */
   composeStyle() {
-    const input = this.controller.adapter.getInputElement();
+    const adapter = this.controller.adapter;
+    const input = adapter.getInputElement();
+    const composer = adapter.getComposerElement();
     const ref = input || document.body;
-    const background = effectiveBackground(ref);
-    const color = getComputedStyle(ref).color;
+    const cs = getComputedStyle(ref);
+    const bar = composer || ref.parentElement || document.body;
+    const background = effectiveBackground(bar);
+
+    // «جعبه» دیداری کادر: نزدیک‌ترین والد ورودی (داخل کامپوزر) که پس‌زمینه، حاشیه یا گوشه گرد دارد
+    let field = null;
+    for (let node = input, i = 0; node && i < 6; node = node.parentElement, i++) {
+      if (composer && node === composer) break;
+      const ns = getComputedStyle(node);
+      const bg = parseRgb(ns.backgroundColor);
+      const hasBg = bg && bg.a > 0.05 && ns.backgroundColor !== background;
+      const hasBorder = parseFloat(ns.borderTopWidth) > 0 && ns.borderTopStyle !== "none";
+      const hasRadius = parseFloat(ns.borderTopLeftRadius) > 0;
+      if (hasBg || hasBorder || hasRadius) {
+        field = {
+          background: hasBg ? ns.backgroundColor : "transparent",
+          border: hasBorder ? `${ns.borderTopWidth} ${ns.borderTopStyle} ${ns.borderTopColor}` : "0",
+          radius: ns.borderTopLeftRadius || "0"
+        };
+        break;
+      }
+    }
+
+    let placeholderColor = "";
+    let placeholderText = input?.getAttribute?.("placeholder") || input?.getAttribute?.("aria-placeholder") ||
+      input?.getAttribute?.("data-placeholder") || "";
+    for (const pseudo of ["::placeholder", "::before"]) {
+      try {
+        const ps = getComputedStyle(ref, pseudo);
+        const content = ps.content && ps.content !== "none" && ps.content !== "normal" ? ps.content.replace(/^["']|["']$/g, "") : "";
+        if (pseudo === "::placeholder" || content) {
+          if (ps.color && ps.color !== cs.color) placeholderColor = ps.color;
+          if (!placeholderText && content) placeholderText = content;
+          if (placeholderColor) break;
+        }
+      } catch {}
+    }
+
+    // متن راهنمای بله ممکن است عنصر جداگانه‌ای کنار ورودی باشد
+    if (input && (!placeholderText || !placeholderColor) && !CONSTANTS.stripFormatting(adapter.getInputValue(input) || "").trim()) {
+      const siblings = Array.from(input.parentElement?.children || []).filter(
+        (el) => el !== input && !el.isContentEditable && !el.querySelector("[contenteditable]")
+      );
+      for (const el of siblings) {
+        const text = (el.textContent || "").trim();
+        if (!text || text.length > 80 || el.querySelector("button, svg, img")) continue;
+        if (!placeholderText) placeholderText = text;
+        if (!placeholderColor) placeholderColor = getComputedStyle(el).color;
+        break;
+      }
+    }
+
+    const caret = cs.caretColor && cs.caretColor !== "auto" ? cs.caretColor : "";
     return {
       background,
-      color,
-      fontFamily: getComputedStyle(ref).fontFamily,
+      color: cs.color,
+      fontFamily: cs.fontFamily,
+      fontSize: cs.fontSize,
+      fontWeight: cs.fontWeight,
+      lineHeight: cs.lineHeight,
+      letterSpacing: cs.letterSpacing,
+      padding: `${cs.paddingTop} ${cs.paddingRight} ${cs.paddingBottom} ${cs.paddingLeft}`,
+      field,
+      placeholderColor,
+      placeholderText: placeholderText.slice(0, 80),
+      accent: caret,
       dark: !isLightColor(background)
     };
   }
@@ -373,6 +440,8 @@ export class ProtectedFrames {
           editing: compose.editing,
           style: this.composeStyle()
         };
+      case "compose-style":
+        return { ok: true, style: this.composeStyle() };
       case "compose-send": {
         const ciphertext = String(msg.payload?.ciphertext || "");
         if (!CONSTANTS.isExactCiphertext(ciphertext)) return { ok: false, error: "bad_ciphertext" };

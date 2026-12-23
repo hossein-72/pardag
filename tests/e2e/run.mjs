@@ -169,7 +169,7 @@ try {
     assert.ok(!sent.includes("سلام"), "sent text must be ciphertext");
     sentCiphertext = sent;
     if (process.env.E2E_SCREENSHOTS) {
-      await sleep(400);
+      await sleep(3500);
       await alice.page.screenshot({
         path: path.join(process.env.E2E_SCREENSHOTS, "compose.png"),
         clip: { x: 0, y: 560, width: 1280, height: 160 }

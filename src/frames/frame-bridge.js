@@ -45,5 +45,5 @@ export function applyTheme(style = {}) {
   if (style.fontSize) root.style.setProperty("--pardag-font-size", style.fontSize);
   if (style.fontFamily) root.style.setProperty("--pardag-font-family", style.fontFamily);
   if (style.background) root.style.setProperty("--pardag-bg", style.background);
-  if (style.dark) root.classList.add("dark");
+  if (typeof style.dark === "boolean") root.classList.toggle("dark", style.dark);
 }
