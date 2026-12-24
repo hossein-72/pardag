@@ -44,6 +44,99 @@ function effectiveBackground(el) {
   return getComputedStyle(document.body).backgroundColor || "rgb(255, 255, 255)";
 }
 
+
+// ---------------------------------------------------------------------------
+// کپی آیکون‌های نوار پیام بله
+// ---------------------------------------------------------------------------
+
+const SVG_PAINT_PROPS = [
+  "fill", "fill-opacity", "fill-rule", "stroke", "stroke-width", "stroke-linecap",
+  "stroke-linejoin", "stroke-opacity", "stroke-miterlimit", "opacity"
+];
+
+/** یک نسخه مستقل از SVG (رنگ‌های محاسبه‌شده درج و <use> باز می‌شود). */
+function serializeSvg(svg, rect) {
+  const clone = svg.cloneNode(true);
+  const originals = [svg, ...svg.querySelectorAll("*")];
+  const copies = [clone, ...clone.querySelectorAll("*")];
+  for (let i = 0; i < originals.length && i < copies.length; i++) {
+    let cs;
+    try {
+      cs = getComputedStyle(originals[i]);
+    } catch {
+      continue;
+    }
+    for (const prop of SVG_PAINT_PROPS) {
+      const v = cs.getPropertyValue(prop);
+      if (v) copies[i].setAttribute(prop, v);
+    }
+    copies[i].removeAttribute("class");
+    copies[i].removeAttribute("style");
+  }
+  for (const use of clone.querySelectorAll("use")) {
+    const ref = use.getAttribute("href") || use.getAttribute("xlink:href") || "";
+    const target = ref.startsWith("#") ? document.getElementById(ref.slice(1)) : null;
+    if (!target) {
+      use.remove();
+      continue;
+    }
+    const g = document.createElementNS("http://www.w3.org/2000/svg", "g");
+    for (const child of target.childNodes) g.appendChild(child.cloneNode(true));
+    if (!clone.getAttribute("viewBox") && target.getAttribute("viewBox")) {
+      clone.setAttribute("viewBox", target.getAttribute("viewBox"));
+    }
+    use.replaceWith(g);
+  }
+  clone.setAttribute("width", String(Math.round(rect.width)));
+  clone.setAttribute("height", String(Math.round(rect.height)));
+  clone.setAttribute("xmlns", "http://www.w3.org/2000/svg");
+  const html = clone.outerHTML;
+  return html.length <= 30000 ? html : "";
+}
+
+function i_hasSend(icons) {
+  return icons.some((i) => i.role === "send");
+}
+
+function iconRole(el) {
+  const text = [
+    el.getAttribute?.("aria-label"), el.getAttribute?.("title"), el.getAttribute?.("data-testid"),
+    typeof el.className === "string" ? el.className : el.className?.baseVal
+  ].join(" ").toLowerCase();
+  if (/emoji|smile|sticker|ایموجی|استیکر|شکلک/.test(text)) return "emoji";
+  if (/attach|clip|file|plus|add|پیوست|فایل|افزودن/.test(text)) return "attach";
+  if (/voice|mic|record|audio|صدا|ضبط|صوت/.test(text)) return "voice";
+  if (/send|ارسال/.test(text)) return "send";
+  return "";
+}
+
+function describeIcon(el, barRect) {
+  const r = el.getBoundingClientRect();
+  if (r.width <= 0 || r.height <= 0) return null;
+  const svg = el.matches?.("svg") ? el : el.querySelector("svg");
+  const img = svg ? null : el.querySelector("img");
+  const svgRect = svg ? svg.getBoundingClientRect() : img ? img.getBoundingClientRect() : r;
+  const cs = getComputedStyle(el);
+  const bg = parseRgb(cs.backgroundColor);
+  let markup = "";
+  let src = "";
+  if (svg) markup = serializeSvg(svg, svgRect);
+  else if (img && /^(https:|data:image\/)/.test(img.src || "")) src = img.src;
+  if (!markup && !src) return null;
+  return {
+    x: Math.round(r.left - barRect.left),
+    b: Math.round(barRect.bottom - r.bottom),
+    w: Math.round(r.width),
+    h: Math.round(r.height),
+    iw: Math.round(svgRect.width),
+    ih: Math.round(svgRect.height),
+    bg: bg && bg.a > 0.05 ? cs.backgroundColor : "",
+    radius: cs.borderTopLeftRadius || "",
+    svg: markup,
+    src
+  };
+}
+
 export class ProtectedFrames {
   constructor(controller) {
     this.controller = controller;
@@ -274,6 +367,80 @@ export class ProtectedFrames {
   }
 
   /**
+   * چیدمان نوار پیام بله: محل کادر متن و آیکون‌ها (با نقش هر کدام) نسبت به نوار.
+   */
+  composerLayout() {
+    const adapter = this.controller.adapter;
+    const input = adapter.getInputElement();
+    const rect = this.controller.getComposerRect();
+    if (!input || !rect || !rect.bar) return this.lastLayout || null;
+    // هنگام ارسال، کادر بله موقتاً متن رمزشده دارد و بله آیکون‌هایش را عوض می‌کند؛ چیدمان قبلی حفظ می‌شود
+    const busy = this.controller.isEncryptingAndSending ||
+      CONSTANTS.stripFormatting(adapter.getInputValue(input) || "").trim();
+    if (busy && this.lastLayout) return { ...this.lastLayout, sendIcon: this.sendIcon || null };
+    const composer = adapter.getComposerElement();
+    const ir = input.getBoundingClientRect();
+
+    const seen = new Set();
+    const clickables = [];
+    for (const node of composer.querySelectorAll('button, [role="button"], svg, img')) {
+      const el = node.closest('button, [role="button"]') || (node.tagName.toLowerCase() === "svg" || node.tagName === "IMG" ? node.parentElement : node);
+      if (!el || seen.has(el) || el.contains(input) || el.closest('[data-bale-enc-ui="1"]')) continue;
+      if (!adapter.isElementVisible?.(el)) continue;
+      seen.add(el);
+      clickables.push(el);
+    }
+    // فقط بیرونی‌ترین عناصر (دکمه‌ای که داخل دکمه دیگر است حذف می‌شود)
+    const top = clickables.filter((el) => !clickables.some((o) => o !== el && o.contains(el)));
+
+    const icons = [];
+    for (const el of top) {
+      const d = describeIcon(el, rect);
+      if (!d) continue;
+      d.role = iconRole(el);
+      d.side = d.x + d.w / 2 > ir.left - rect.left + ir.width / 2 ? "right" : "left";
+      icons.push(d);
+    }
+
+    // نقش‌هایی که از برچسب معلوم نشد، از روی چیدمان بله حدس زده می‌شوند:
+    // سمت راست کادر (کنار متن) = صدا/ارسال؛ سمت چپ: نزدیک‌تر به متن = ایموجی، دورتر = پیوست
+    const right = icons.filter((i) => i.side === "right").sort((a, b) => b.x - a.x);
+    const left = icons.filter((i) => i.side === "left").sort((a, b) => b.x - a.x);
+    if (right[0] && !right[0].role) right[0].role = "voice";
+    if (left[0] && !left[0].role) left[0].role = "emoji";
+    if (left[1] && !left[1].role) left[1].role = "attach";
+    for (const i of icons) if (!i.role) i.role = "other";
+    if (i_hasSend(icons) && !icons.some((i) => i.role === "voice")) {
+      icons.find((i) => i.role === "send").role = "voice";
+    }
+
+    return (this.lastLayout = {
+      height: Math.round(rect.height),
+      input: {
+        left: Math.round(ir.left - rect.left),
+        right: Math.round(rect.right - ir.right),
+        top: Math.round(ir.top - rect.top),
+        bottom: Math.round(rect.bottom - ir.bottom)
+      },
+      icons: icons.filter((i) => i.role !== "send").slice(0, 6),
+      sendIcon: this.sendIcon || null
+    });
+  }
+
+  /** وقتی بله دکمه ارسال را نشان می‌دهد (هنگام ارسال متن رمزشده)، شکل آن ذخیره می‌شود. */
+  captureSendIcon() {
+    try {
+      const btn = this.controller.adapter.getSendButtonElement();
+      const rect = this.controller.getComposerRect();
+      if (!btn || !rect || !rect.bar) return;
+      const d = describeIcon(btn, rect);
+      if (d) this.sendIcon = { ...d, role: "send" };
+    } catch {
+      // ادامه
+    }
+  }
+
+  /**
    * ظاهر کادر پیام بله را از استایل‌های محاسبه‌شده خودش می‌خوانیم تا کادر محافظت‌شده
    * همان فونت، رنگ، فاصله‌ها، پس‌زمینه، حاشیه و گردی گوشه‌ها را داشته باشد.
    * (خود کادر بله را نمی‌توان کپی کرد: کد آن در صفحه بله اجرا می‌شود و متن را می‌بیند.)
@@ -349,7 +516,8 @@ export class ProtectedFrames {
       placeholderColor,
       placeholderText: placeholderText.slice(0, 80),
       accent: caret,
-      dark: !isLightColor(background)
+      dark: !isLightColor(background),
+      layout: this.composerLayout()
     };
   }
 

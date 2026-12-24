@@ -21,15 +21,14 @@
       <span id="status-text"></span>
       <span id="status-actions" class="actions"></span>
     </div>
-    <div class="row">
-      <button type="button" id="btn-attach" class="icon" title="ارسال فایل رمزنگاری‌شده">📎</button>
-      <div class="field">
-        <span id="lock-label" class="lock" title="">🔒</span>
-        <textarea id="input" rows="1" dir="auto" spellcheck="true" autocomplete="off" placeholder="پیام محافظت‌شده..."></textarea>
-        <span id="verify-chip" class="chip warn" hidden title="هویت مخاطب تأیید نشده؛ برای مقایسه کد امنیتی بزنید">⚠️</span>
-        <button type="button" id="btn-hide" class="icon tiny" title="استفاده موقت از کادر خود بله (برای استیکر، صدا و فایل رمزنگاری‌نشده)">⤓</button>
+    <div id="emoji-panel" class="emoji-panel" hidden></div>
+    <div id="row" class="row">
+      <div id="field" class="field">
+        <textarea id="input" rows="1" spellcheck="true" autocomplete="off" placeholder="پیام خود را بنویسید..."></textarea>
       </div>
-      <button type="button" id="btn-send" class="send" title="ارسال رمزنگاری‌شده" disabled>➤</button>
+      <button type="button" id="lock-label" class="lock" title="">
+        <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="5" y="11" width="14" height="10" rx="2"/><path d="M8 11V7a4 4 0 0 1 8 0v4"/></svg>
+      </button>
     </div>
     <input type="file" id="file-input" hidden>
   </div>

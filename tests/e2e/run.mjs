@@ -125,6 +125,12 @@ try {
   await step("extension loads on the mock Bale page", async () => {
     await waitFor(() => alice.page.locator("#bale-enc-floating-lock-btn").count(), { label: "alice badge" });
     await waitFor(() => bob.page.locator("#bale-enc-floating-lock-btn").count(), { label: "bob badge" });
+    if (process.env.E2E_SCREENSHOTS) {
+      await alice.page.screenshot({
+        path: path.join(process.env.E2E_SCREENSHOTS, "bale-bar.png"),
+        clip: { x: 0, y: 620, width: 1280, height: 100 }
+      });
+    }
   });
 
   await step("key exchange: request, approve, active on both sides", async () => {
@@ -161,6 +167,14 @@ try {
     const input = composeFrame(alice).locator("#input");
     await waitFor(() => input.isEditable(), { label: "compose editable" });
     await input.fill(secret);
+    // مثل بله: با نوشتن متن، آیکون میکروفون به دکمه ارسال تبدیل می‌شود
+    await waitFor(() => composeFrame(alice).locator("#btn-send").isVisible(), { label: "send icon replaces mic" });
+    if (process.env.E2E_SCREENSHOTS) {
+      await alice.page.screenshot({
+        path: path.join(process.env.E2E_SCREENSHOTS, "compose-typing.png"),
+        clip: { x: 0, y: 620, width: 1280, height: 100 }
+      });
+    }
     await input.press("Enter");
 
     const sent = await waitFor(async () => (await deliver(alice, bob)).find((t) => t.startsWith("PARDAG")), {
@@ -172,7 +186,7 @@ try {
       await sleep(3500);
       await alice.page.screenshot({
         path: path.join(process.env.E2E_SCREENSHOTS, "compose.png"),
-        clip: { x: 0, y: 560, width: 1280, height: 160 }
+        clip: { x: 0, y: 620, width: 1280, height: 100 }
       });
     }
 

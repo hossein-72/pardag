@@ -3,16 +3,17 @@ body {
   background: var(--pardag-bg);
   display: flex;
   flex-direction: column;
-  justify-content: center;
+  justify-content: flex-end;
 }
 .app {
   display: flex;
   flex-direction: column;
   gap: 3px;
-  padding: 2px 4px;
+  padding: 0;
   background: var(--pardag-bg);
 }
 .bar {
+  margin: 4px 8px 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -39,22 +40,6 @@ body {
   cursor: pointer;
   white-space: nowrap;
 }
-.row { display: flex; align-items: center; gap: 6px; }
-.field {
-  flex: 1;
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  min-width: 0;
-  min-height: 40px;
-  border: 1px solid color-mix(in srgb, var(--pardag-accent) 55%, transparent);
-  border-radius: 20px;
-  padding: 2px 6px 2px 12px;
-}
-.field:focus-within { border-color: var(--pardag-accent); }
-.lock { font-size: 13px; line-height: 1; flex: none; cursor: default; }
-.chip { flex: none; font-size: 13px; line-height: 1; cursor: pointer; }
-.chip[hidden] { display: none; }
 textarea {
   width: 100%;
   resize: none;
@@ -71,32 +56,6 @@ textarea {
   min-width: 0;
   unicode-bidi: plaintext;
 }
-button.icon {
-  width: 32px;
-  height: 32px;
-  flex: none;
-  border-radius: 50%;
-  border: 0;
-  background: transparent;
-  font-size: 18px;
-  cursor: pointer;
-  color: var(--pardag-text);
-}
-button.icon.tiny { flex: none; width: 24px; height: 24px; font-size: 13px; color: var(--pardag-muted); }
-button.icon:hover { background: color-mix(in srgb, var(--pardag-text) 8%, transparent); }
-button.send {
-  flex: none;
-  width: 36px;
-  height: 36px;
-  border-radius: 50%;
-  border: 0;
-  background: var(--pardag-accent);
-  color: #fff;
-  font-size: 16px;
-  cursor: pointer;
-  transform: scaleX(-1);
-}
-button.send:disabled { opacity: 0.4; cursor: default; }
 .drop {
   position: fixed;
   inset: 0;
@@ -110,20 +69,98 @@ button.send:disabled { opacity: 0.4; cursor: default; }
 }
 .drop[hidden] { display: none; }
 
-/* ---- ظاهر کپی‌شده از کادر پیام بله ---- */
+
+/* ---- نوار پیام: کپی چیدمان و آیکون‌های بله ---- */
+.row { position: relative; height: 56px; }
+.field {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  background: var(--pardag-field-bg, transparent);
+  border: var(--pardag-field-border, 0);
+  border-radius: var(--pardag-field-radius, 0);
+  min-width: 0;
+}
 textarea {
+  flex: 1;
+  min-width: 0;
+  resize: none;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: var(--pardag-text);
+  font: inherit;
   font-weight: var(--pardag-font-weight, inherit);
   line-height: var(--pardag-line-height, 1.5);
   letter-spacing: var(--pardag-letter-spacing, normal);
   caret-color: var(--pardag-accent);
+  padding: var(--pardag-input-padding, 6px 0);
+  margin: 0;
+  max-height: 160px;
+  unicode-bidi: plaintext;
+  overflow-y: auto;
 }
 textarea::placeholder { color: var(--pardag-placeholder, var(--pardag-muted)); opacity: 1; }
-:root.bale-look .field {
-  background: var(--pardag-field-bg);
-  border: var(--pardag-field-border);
-  border-radius: var(--pardag-field-radius);
-  padding: 0 4px 0 8px;
+
+.bale-icon {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0;
+  margin: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+  color: var(--pardag-icon, var(--pardag-placeholder, var(--pardag-muted)));
 }
-:root.bale-look .field:focus-within { border: var(--pardag-field-border); }
-:root.bale-look textarea { padding: var(--pardag-input-padding, 6px 0); padding-inline-start: 0; }
-:root.bale-look .lock { opacity: 0.75; font-size: 12px; }
+.bale-icon svg, .bale-icon img { display: block; pointer-events: none; }
+.bale-icon:disabled { cursor: default; opacity: 0.5; }
+.bale-icon .main, .bale-icon .alt { display: contents; }
+.bale-icon .alt[hidden], .bale-icon .main[hidden] { display: none; }
+
+.lock {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--pardag-placeholder, var(--pardag-muted));
+  opacity: 0.8;
+  cursor: help;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.lock.unverified { color: var(--pardag-warn); opacity: 1; cursor: pointer; }
+
+.emoji-panel {
+  margin: 4px 8px 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(34px, 1fr));
+  gap: 2px;
+  max-height: 168px;
+  overflow-y: auto;
+  padding: 6px;
+  border-radius: 12px;
+  background: color-mix(in srgb, var(--pardag-text) 5%, var(--pardag-bg));
+}
+.emoji-panel[hidden] { display: none; }
+.emoji-panel button {
+  font-size: 22px;
+  line-height: 1;
+  height: 34px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  cursor: pointer;
+}
+.emoji-panel button:hover { background: color-mix(in srgb, var(--pardag-text) 10%, transparent); }
+.emoji-panel .emoji-footer {
+  grid-column: 1 / -1;
+  font-size: 11.5px;
+  height: auto;
+  padding: 6px;
+  color: var(--pardag-muted);
+}

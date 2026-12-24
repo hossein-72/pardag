@@ -138,16 +138,17 @@ class ContentController {
     const inputRect = inputEl.getBoundingClientRect();
     if (inputRect.width <= 0 || inputRect.height <= 0) return null;
 
-    let left = inputRect.left;
-    let right = inputRect.right;
+    // اگر نوار پیام بله (کامپوزر) پیدا شد، قاب دقیقاً روی کل نوار قرار می‌گیرد تا آیکون‌ها هم کپی شوند
     const composer = this.adapter.getComposerElement();
     if (composer && composer.contains(inputEl)) {
       const c = composer.getBoundingClientRect();
-      if (c.width > 0 && c.width < window.innerWidth * 0.98 && c.height < 320) {
-        left = Math.min(left, c.left);
-        right = Math.max(right, c.right);
+      if (c.width > 120 && c.height > 0 && c.height < 220) {
+        return { left: c.left, right: c.right, top: c.top, bottom: c.bottom, width: c.width, height: c.height, bar: true };
       }
     }
+
+    const left = inputRect.left;
+    const right = inputRect.right;
     const top = inputRect.top - 6;
     const bottom = Math.min(window.innerHeight, inputRect.bottom + 6);
     return { left, right, top, bottom, width: right - left, height: bottom - top };
@@ -2555,6 +2556,7 @@ class ContentController {
       this.setDraftInputValue(inputEl, ciphertext);
       this.programmaticInput = true;
       await new Promise((r) => setTimeout(r, 90));
+      this.frames?.captureSendIcon();
 
       const btn = this.adapter.getSendButtonElement();
       if (btn && btn.isConnected && !btn.disabled && btn.getAttribute("aria-disabled") !== "true") {
